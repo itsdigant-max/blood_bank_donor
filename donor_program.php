@@ -1,0 +1,1530 @@
+<?php
+/**
+ * Blood Bank - Donor Program Setup & Service Functions (PHP 8+, MySQL, PDO)
+ *
+ * Covers all 9 core tables:
+ *   users, admin, blood_groups, donors, hospitals, patients,
+ *   donations, blood_stock, blood_requests (plus unit_issues).
+ *
+ * Usage:
+ *   require 'donor_program.php';
+ *   $pdo = getDB();
+ *   setupDonorProgram($pdo, [
+ *       'admin_username'   => 'chief_admin',
+ *       'admin_password'   => 'ChangeMe!2026',
+ *       'seed_sample_data' => true,
+ *   ]);
+ *   $result = registerDonor($pdo, [...]);
+ */
+
+const BLOOD_GROUPS = ['O-', 'O+', 'A-', 'A+', 'B-', 'B+', 'AB-', 'AB+'];
+
+const COMPATIBLE_DONOR_TYPES = [
+    'O-'  => ['O-'],
+    'O+'  => ['O+', 'O-'],
+    'A-'  => ['A-', 'O-'],
+    'A+'  => ['A+', 'A-', 'O+', 'O-'],
+    'B-'  => ['B-', 'O-'],
+    'B+'  => ['B+', 'B-', 'O+', 'O-'],
+    'AB-' => ['AB-', 'A-', 'B-', 'O-'],
+    'AB+' => ['AB+', 'AB-', 'A+', 'A-', 'B+', 'B-', 'O+', 'O-'],
+];
+
+const DEFAULT_SHELF_LIFE_DAYS = 42;
+const DEFAULT_LOW_STOCK_THRESHOLD = 5;
+
+// ---------- 1. Database connection ----------
+function getDB(array $config = []): PDO
+{
+    $fileConfig = [];
+    $configPath = __DIR__ . '/config/database.php';
+    if (is_file($configPath)) {
+        $loaded = require $configPath;
+        if (is_array($loaded)) {
+            $fileConfig = $loaded;
+        }
+    }
+
+    $merged  = array_merge($fileConfig, $config);
+    $host    = (string)($merged['host'] ?? (getenv('DB_HOST') ?: 'localhost'));
+    $port    = (int)($merged['port'] ?? (getenv('DB_PORT') ?: 3306));
+    $db      = (string)($merged['db'] ?? (getenv('DB_NAME') ?: 'bloodbank'));
+    $user    = (string)($merged['user'] ?? (getenv('DB_USER') ?: 'root'));
+    $pass    = (string)($merged['pass'] ?? (getenv('DB_PASS') !== false ? getenv('DB_PASS') : ''));
+    $charset = (string)($merged['charset'] ?? 'utf8mb4');
+
+    if (!preg_match('/^[A-Za-z0-9_]+$/', $db)) {
+        throw new InvalidArgumentException('Invalid database name.');
+    }
+
+    $root = new PDO("mysql:host=$host;port=$port;charset=$charset", $user, $pass, [
+        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+    ]);
+    $root->exec("CREATE DATABASE IF NOT EXISTS `$db` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
+
+    return new PDO("mysql:host=$host;port=$port;dbname=$db;charset=$charset", $user, $pass, [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES   => false,
+    ]);
+}
+
+function isDatabaseInitialized(PDO $pdo): bool
+{
+    $required = ['users', 'admin', 'blood_groups', 'donors', 'hospitals', 'patients', 'donations', 'blood_stock', 'blood_requests'];
+    $placeholders = implode(',', array_fill(0, count($required), '?'));
+    $stmt = $pdo->prepare("
+        SELECT COUNT(*)
+        FROM information_schema.tables
+        WHERE table_schema = DATABASE()
+          AND table_name IN ($placeholders)
+    ");
+    $stmt->execute($required);
+    return (int)$stmt->fetchColumn() === count($required);
+}
+
+// ---------- Internal helpers ----------
+function normalizeBloodGroup(string $bloodGroup): ?string
+{
+    $normalized = strtoupper(str_replace(' ', '', trim($bloodGroup)));
+    return in_array($normalized, BLOOD_GROUPS, true) ? $normalized : null;
+}
+
+function parseStrictIsoDate(string $value): ?DateTimeImmutable
+{
+    $trimmed = trim($value);
+    $dt = DateTimeImmutable::createFromFormat('!Y-m-d', $trimmed);
+    if (!$dt || $dt->format('Y-m-d') !== $trimmed) {
+        return null;
+    }
+    return $dt;
+}
+
+function runInTransaction(PDO $pdo, callable $fn): mixed
+{
+    $ownsTx = !$pdo->inTransaction();
+    if ($ownsTx) {
+        $pdo->beginTransaction();
+    }
+    try {
+        $result = $fn();
+        if ($ownsTx && $pdo->inTransaction()) {
+            $pdo->commit();
+        }
+        return $result;
+    } catch (Throwable $e) {
+        if ($ownsTx && $pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        throw $e;
+    }
+}
+
+function generateTempCode(): string
+{
+    return 'TMP-' . bin2hex(random_bytes(6));
+}
+
+function evaluateDonorRowEligibility(array $donor, ?DateTimeImmutable $asOf = null): array
+{
+    if (!(int)$donor['is_active']) {
+        return ['eligible' => false, 'reason' => 'Donor account is inactive.'];
+    }
+    if ((int)($donor['is_deferred'] ?? 0) === 1) {
+        $detail = !empty($donor['deferral_reason']) ? ' (' . $donor['deferral_reason'] . ')' : '';
+        return ['eligible' => false, 'reason' => 'Donor is currently deferred' . $detail . '.'];
+    }
+
+    $today = $asOf ?? new DateTimeImmutable('today');
+
+    if (!empty($donor['date_of_birth'])) {
+        $dob = parseStrictIsoDate((string)$donor['date_of_birth']);
+        if ($dob !== null) {
+            $age = $dob->diff($today)->y;
+            if ($age < 18 || $age > 65) {
+                return ['eligible' => false, 'reason' => 'Donor must be between 18 and 65 years old.'];
+            }
+        }
+    }
+
+    if (empty($donor['last_donation_date'])) {
+        return ['eligible' => true, 'reason' => 'First-time donor.'];
+    }
+
+    // Standard guideline: 90 days (3 months) for men/other, 120 days (4 months) for women
+    $gapDays  = ($donor['gender'] ?? '') === 'female' ? 120 : 90;
+    $nextDate = (new DateTimeImmutable((string)$donor['last_donation_date']))->modify("+$gapDays days");
+
+    if ($today >= $nextDate) {
+        return ['eligible' => true, 'reason' => 'Minimum gap satisfied.'];
+    }
+
+    return [
+        'eligible'           => false,
+        'reason'             => 'Too soon since last donation.',
+        'next_eligible_date' => $nextDate->format('Y-m-d'),
+    ];
+}
+
+// ---------- 2. Program setup: create all 9 tables + seed reference data ----------
+function setupDonorProgram(PDO $pdo, array $options = []): array
+{
+    $lowStockThreshold = max(0, (int)($options['low_stock_threshold'] ?? DEFAULT_LOW_STOCK_THRESHOLD));
+
+    // 1. users
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS users (
+            id            INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            user_code     VARCHAR(24)  NOT NULL UNIQUE,
+            username      VARCHAR(50)  NOT NULL UNIQUE,
+            email         VARCHAR(150) NULL UNIQUE,
+            password_hash VARCHAR(255) NOT NULL,
+            role          ENUM('admin','staff','donor','hospital') NOT NULL DEFAULT 'donor',
+            is_active     TINYINT(1)   NOT NULL DEFAULT 1,
+            created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            INDEX idx_users_role (role, is_active)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    ");
+
+    // 2. admin
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS admin (
+            id             INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            admin_code     VARCHAR(24)  NOT NULL UNIQUE,
+            user_id        INT UNSIGNED NOT NULL UNIQUE,
+            full_name      VARCHAR(100) NOT NULL,
+            department     VARCHAR(80)  NULL,
+            phone          VARCHAR(20)  NULL,
+            is_super_admin TINYINT(1)   NOT NULL DEFAULT 0,
+            created_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    ");
+
+    // 3. blood_groups
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS blood_groups (
+            blood_group         VARCHAR(3) PRIMARY KEY,
+            abo_group           ENUM('O','A','B','AB') NOT NULL,
+            rh_factor           ENUM('+','-') NOT NULL,
+            low_stock_threshold SMALLINT UNSIGNED NOT NULL DEFAULT 5,
+            description         VARCHAR(150) NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    ");
+
+    // 4. donors
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS donors (
+            id                 INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            user_id            INT UNSIGNED NULL UNIQUE,
+            full_name          VARCHAR(100) NOT NULL,
+            email              VARCHAR(150) NOT NULL UNIQUE,
+            phone              VARCHAR(20)  NOT NULL,
+            date_of_birth      DATE NOT NULL,
+            gender             ENUM('male','female','other') NOT NULL,
+            blood_group        VARCHAR(3)   NOT NULL,
+            weight_kg          DECIMAL(5,2) NOT NULL,
+            hemoglobin         DECIMAL(4,1) NULL,
+            city               VARCHAR(80)  NOT NULL,
+            address            VARCHAR(255) NULL,
+            is_deferred        TINYINT(1)   NOT NULL DEFAULT 0,
+            deferral_reason    VARCHAR(255) NULL,
+            last_donation_date DATE NULL,
+            is_active          TINYINT(1)   NOT NULL DEFAULT 1,
+            created_at         TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at         TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL,
+            FOREIGN KEY (blood_group) REFERENCES blood_groups(blood_group),
+            INDEX idx_group_city (blood_group, city)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    ");
+
+    // 5. hospitals
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS hospitals (
+            id             INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            hospital_code  VARCHAR(24)  NOT NULL UNIQUE,
+            user_id        INT UNSIGNED NULL UNIQUE,
+            name           VARCHAR(150) NOT NULL,
+            license_number VARCHAR(60)  NULL UNIQUE,
+            contact_person VARCHAR(100) NOT NULL,
+            phone          VARCHAR(20)  NOT NULL,
+            email          VARCHAR(150) NULL,
+            address        VARCHAR(255) NULL,
+            city           VARCHAR(80)  NOT NULL,
+            is_verified    TINYINT(1)   NOT NULL DEFAULT 1,
+            created_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL,
+            INDEX idx_hospitals_city (city)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    ");
+
+    // 6. patients
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS patients (
+            id            INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            patient_code  VARCHAR(24)  NOT NULL UNIQUE,
+            full_name     VARCHAR(100) NOT NULL,
+            blood_group   VARCHAR(3)   NOT NULL,
+            date_of_birth DATE NULL,
+            gender        ENUM('male','female','other') NULL,
+            phone         VARCHAR(20)  NULL,
+            hospital_id   INT UNSIGNED NULL,
+            medical_notes VARCHAR(255) NULL,
+            created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            FOREIGN KEY (blood_group) REFERENCES blood_groups(blood_group),
+            FOREIGN KEY (hospital_id) REFERENCES hospitals(id) ON DELETE SET NULL,
+            INDEX idx_patients_group (blood_group)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    ");
+
+    // 7. donations
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS donations (
+            id                    INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            donor_id              INT UNSIGNED NOT NULL,
+            blood_group           VARCHAR(3)   NOT NULL,
+            donation_date         DATE NOT NULL,
+            volume_ml             SMALLINT UNSIGNED NOT NULL DEFAULT 350,
+            hemoglobin            DECIMAL(4,1) NULL,
+            collected_by_admin_id INT UNSIGNED NULL,
+            notes                 VARCHAR(255) NULL,
+            created_at            TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (donor_id) REFERENCES donors(id) ON DELETE CASCADE,
+            FOREIGN KEY (blood_group) REFERENCES blood_groups(blood_group),
+            FOREIGN KEY (collected_by_admin_id) REFERENCES admin(id) ON DELETE SET NULL,
+            INDEX idx_donor_date (donor_id, donation_date)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    ");
+
+    // 8. blood_stock
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS blood_stock (
+            id               INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            unit_code        VARCHAR(24)  NOT NULL UNIQUE,
+            donation_id      INT UNSIGNED NOT NULL UNIQUE,
+            donor_id         INT UNSIGNED NOT NULL,
+            blood_group      VARCHAR(3)   NOT NULL,
+            volume_ml        SMALLINT UNSIGNED NOT NULL DEFAULT 350,
+            collected_on     DATE NOT NULL,
+            expires_on       DATE NOT NULL,
+            storage_location VARCHAR(80)  NULL,
+            status           ENUM('available','reserved','issued','expired','discarded') NOT NULL DEFAULT 'available',
+            notes            VARCHAR(255) NULL,
+            created_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (donation_id) REFERENCES donations(id) ON DELETE CASCADE,
+            FOREIGN KEY (donor_id) REFERENCES donors(id) ON DELETE CASCADE,
+            FOREIGN KEY (blood_group) REFERENCES blood_groups(blood_group),
+            INDEX idx_stock_avail (blood_group, status, expires_on)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    ");
+
+    // 9. blood_requests (+ unit_issues allocation join table)
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS blood_requests (
+            id                   INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            request_code         VARCHAR(24)  NOT NULL UNIQUE,
+            patient_id           INT UNSIGNED NOT NULL,
+            hospital_id          INT UNSIGNED NOT NULL,
+            blood_group          VARCHAR(3)   NOT NULL,
+            units_requested      SMALLINT UNSIGNED NOT NULL,
+            units_fulfilled      SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+            urgency              ENUM('routine','urgent','emergency') NOT NULL DEFAULT 'routine',
+            status               ENUM('pending','partially_fulfilled','fulfilled','cancelled') NOT NULL DEFAULT 'pending',
+            requested_by_user_id INT UNSIGNED NULL,
+            approved_by_admin_id INT UNSIGNED NULL,
+            notes                VARCHAR(255) NULL,
+            requested_at         TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (patient_id) REFERENCES patients(id) ON DELETE CASCADE,
+            FOREIGN KEY (hospital_id) REFERENCES hospitals(id) ON DELETE CASCADE,
+            FOREIGN KEY (blood_group) REFERENCES blood_groups(blood_group),
+            FOREIGN KEY (requested_by_user_id) REFERENCES users(id) ON DELETE SET NULL,
+            FOREIGN KEY (approved_by_admin_id) REFERENCES admin(id) ON DELETE SET NULL,
+            INDEX idx_req_status (status, requested_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    ");
+
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS unit_issues (
+            id                 INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            request_id         INT UNSIGNED NOT NULL,
+            stock_id           INT UNSIGNED NOT NULL UNIQUE,
+            issued_by_admin_id INT UNSIGNED NULL,
+            issued_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (request_id) REFERENCES blood_requests(id) ON DELETE CASCADE,
+            FOREIGN KEY (stock_id) REFERENCES blood_stock(id) ON DELETE CASCADE,
+            FOREIGN KEY (issued_by_admin_id) REFERENCES admin(id) ON DELETE SET NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    ");
+
+    // Seed blood_groups idempotently
+    $descriptions = [
+        'O-'  => 'Universal RBC donor; can receive only O-',
+        'O+'  => 'Most common blood group; compatible with Rh+ recipients',
+        'A-'  => 'Can donate RBCs to A-, A+, AB-, AB+',
+        'A+'  => 'Can donate RBCs to A+, AB+',
+        'B-'  => 'Can donate RBCs to B-, B+, AB-, AB+',
+        'B+'  => 'Can donate RBCs to B+, AB+',
+        'AB-' => 'Universal plasma donor; RBC donor to AB-, AB+',
+        'AB+' => 'Universal RBC recipient; plasma donor',
+    ];
+    $groupStmt = $pdo->prepare("
+        INSERT IGNORE INTO blood_groups (blood_group, abo_group, rh_factor, low_stock_threshold, description)
+        VALUES (?, ?, ?, ?, ?)
+    ");
+    foreach (BLOOD_GROUPS as $group) {
+        $abo = substr($group, 0, -1);
+        $rh  = substr($group, -1);
+        $groupStmt->execute([$group, $abo, $rh, $lowStockThreshold, $descriptions[$group]]);
+    }
+
+    // Optional initial super-admin setup
+    $adminCreated = false;
+    $adminUser = trim((string)($options['admin_username'] ?? ''));
+    $adminPass = (string)($options['admin_password'] ?? '');
+    if ($adminUser !== '' || $adminPass !== '') {
+        if ($adminUser === '' || $adminPass === '') {
+            throw new InvalidArgumentException('Both admin_username and admin_password must be provided together.');
+        }
+        $check = $pdo->prepare('SELECT id FROM users WHERE username = ?');
+        $check->execute([strtolower($adminUser)]);
+        if (!$check->fetch()) {
+            $res = createAdmin($pdo, [
+                'full_name'      => (string)($options['admin_full_name'] ?? 'System Administrator'),
+                'username'       => $adminUser,
+                'password'       => $adminPass,
+                'email'          => $options['admin_email'] ?? null,
+                'department'     => 'Administration',
+                'is_super_admin' => true,
+            ]);
+            if (!$res['success']) {
+                throw new RuntimeException(implode(' ', $res['errors'] ?? ['Failed to create initial admin.']));
+            }
+            $adminCreated = true;
+        }
+    }
+
+    // Optional sample seed data across all 9 tables
+    $seeded = false;
+    if (!empty($options['seed_sample_data'])) {
+        $seeded = seedSampleData($pdo);
+    }
+
+    return [
+        'success'       => true,
+        'tables'        => ['users', 'admin', 'blood_groups', 'donors', 'hospitals', 'patients', 'donations', 'blood_stock', 'blood_requests'],
+        'blood_groups'  => count(BLOOD_GROUPS),
+        'admin_created' => $adminCreated,
+        'seeded'        => $seeded,
+    ];
+}
+
+// ---------- 3. Users & Admin management ----------
+function createUser(PDO $pdo, array $d): array
+{
+    $username = strtolower(trim((string)($d['username'] ?? '')));
+    $password = (string)($d['password'] ?? '');
+    $role     = strtolower(trim((string)($d['role'] ?? 'donor')));
+    $emailRaw = trim((string)($d['email'] ?? ''));
+    $email    = $emailRaw !== '' ? strtolower($emailRaw) : null;
+
+    $errors = [];
+    if (!preg_match('/^[a-z0-9_.-]{3,50}$/', $username)) {
+        $errors[] = 'username must be 3-50 characters (letters, digits, ., _, -).';
+    }
+    if (strlen($password) < 6 || trim($password) === '') {
+        $errors[] = 'password must be at least 6 characters.';
+    }
+    if (!in_array($role, ['admin', 'staff', 'donor', 'hospital'], true)) {
+        $errors[] = 'Invalid role.';
+    }
+    if ($email !== null && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        $errors[] = 'Invalid email address.';
+    }
+    if ($errors) {
+        return ['success' => false, 'errors' => $errors];
+    }
+
+    return runInTransaction($pdo, function () use ($pdo, $username, $password, $role, $email): array {
+        $dup = $pdo->prepare('SELECT id FROM users WHERE username = ?');
+        $dup->execute([$username]);
+        if ($dup->fetch()) {
+            return ['success' => false, 'errors' => ['Username already exists.']];
+        }
+        if ($email !== null) {
+            $dupEmail = $pdo->prepare('SELECT id FROM users WHERE email = ?');
+            $dupEmail->execute([$email]);
+            if ($dupEmail->fetch()) {
+                return ['success' => false, 'errors' => ['Email already exists.']];
+            }
+        }
+
+        $hash = password_hash($password, PASSWORD_DEFAULT);
+        $pdo->prepare('INSERT INTO users (user_code, username, email, password_hash, role) VALUES (?, ?, ?, ?, ?)')
+            ->execute([generateTempCode(), $username, $email, $hash, $role]);
+        $userId = (int)$pdo->lastInsertId();
+        $userCode = sprintf('USR-%04d', $userId);
+        $pdo->prepare('UPDATE users SET user_code = ? WHERE id = ?')->execute([$userCode, $userId]);
+
+        return ['success' => true, 'user_id' => $userId, 'user_code' => $userCode];
+    });
+}
+
+function authenticateUser(PDO $pdo, string $username, string $password): array
+{
+    $normalized = strtolower(trim($username));
+    if ($normalized === '' || $password === '') {
+        return ['authenticated' => false, 'error' => 'Invalid username or password.'];
+    }
+    $stmt = $pdo->prepare('SELECT id, user_code, username, email, password_hash, role, is_active FROM users WHERE username = ?');
+    $stmt->execute([$normalized]);
+    $user = $stmt->fetch();
+
+    if (!$user || !password_verify($password, (string)$user['password_hash'])) {
+        return ['authenticated' => false, 'error' => 'Invalid username or password.'];
+    }
+    if (!(int)$user['is_active']) {
+        return ['authenticated' => false, 'error' => 'User account is inactive.'];
+    }
+    unset($user['password_hash']);
+    return ['authenticated' => true, 'user' => $user];
+}
+
+function createAdmin(PDO $pdo, array $d): array
+{
+    $fullName = trim((string)($d['full_name'] ?? ''));
+    if ($fullName === '') {
+        return ['success' => false, 'errors' => ['full_name is required.']];
+    }
+
+    return runInTransaction($pdo, function () use ($pdo, $d, $fullName): array {
+        $userId = isset($d['user_id']) ? (int)$d['user_id'] : 0;
+        if ($userId > 0) {
+            $u = $pdo->prepare('SELECT id, role FROM users WHERE id = ?');
+            $u->execute([$userId]);
+            $userRow = $u->fetch();
+            if (!$userRow) {
+                return ['success' => false, 'errors' => ['Referenced user not found.']];
+            }
+            if ($userRow['role'] !== 'admin') {
+                return ['success' => false, 'errors' => ['User must have role admin.']];
+            }
+            $dupAdmin = $pdo->prepare('SELECT id FROM admin WHERE user_id = ?');
+            $dupAdmin->execute([$userId]);
+            if ($dupAdmin->fetch()) {
+                return ['success' => false, 'errors' => ['Admin profile already exists for this user.']];
+            }
+        } else {
+            $userRes = createUser($pdo, [
+                'username' => $d['username'] ?? '',
+                'password' => $d['password'] ?? '',
+                'role'     => 'admin',
+                'email'    => $d['email'] ?? null,
+            ]);
+            if (!$userRes['success']) {
+                return $userRes;
+            }
+            $userId = (int)$userRes['user_id'];
+        }
+
+        $pdo->prepare('INSERT INTO admin (admin_code, user_id, full_name, department, phone, is_super_admin) VALUES (?, ?, ?, ?, ?, ?)')
+            ->execute([
+                generateTempCode(),
+                $userId,
+                $fullName,
+                isset($d['department']) && trim((string)$d['department']) !== '' ? trim((string)$d['department']) : null,
+                isset($d['phone']) && trim((string)$d['phone']) !== '' ? trim((string)$d['phone']) : null,
+                !empty($d['is_super_admin']) ? 1 : 0,
+            ]);
+        $adminId = (int)$pdo->lastInsertId();
+        $adminCode = sprintf('ADM-%04d', $adminId);
+        $pdo->prepare('UPDATE admin SET admin_code = ? WHERE id = ?')->execute([$adminCode, $adminId]);
+
+        return ['success' => true, 'admin_id' => $adminId, 'admin_code' => $adminCode, 'user_id' => $userId];
+    });
+}
+
+// ---------- 4. Register a donor (validates basic eligibility) ----------
+function registerDonor(PDO $pdo, array $d): array
+{
+    $errors = [];
+
+    $required = ['full_name', 'email', 'phone', 'date_of_birth', 'gender', 'blood_group', 'weight_kg', 'city'];
+    foreach ($required as $f) {
+        if (trim((string)($d[$f] ?? '')) === '') {
+            $errors[] = "$f is required.";
+        }
+    }
+    if ($errors) {
+        return ['success' => false, 'errors' => $errors];
+    }
+
+    $email      = strtolower(trim((string)$d['email']));
+    $gender     = strtolower(trim((string)$d['gender']));
+    $bloodGroup = normalizeBloodGroup((string)$d['blood_group']);
+    $weightKg   = (float)$d['weight_kg'];
+
+    if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        $errors[] = 'Invalid email address.';
+    }
+    if (!in_array($gender, ['male', 'female', 'other'], true)) {
+        $errors[] = 'Invalid gender. Must be male, female, or other.';
+    }
+    if ($bloodGroup === null) {
+        $errors[] = 'Invalid blood group.';
+    }
+
+    $dob   = parseStrictIsoDate((string)$d['date_of_birth']);
+    $today = new DateTimeImmutable('today');
+    if (!$dob) {
+        $errors[] = 'Invalid date of birth (expected YYYY-MM-DD).';
+    } elseif ($dob > $today) {
+        $errors[] = 'Date of birth cannot be in the future.';
+    } else {
+        $age = $dob->diff($today)->y;
+        if ($age < 18 || $age > 65) {
+            $errors[] = 'Donor must be between 18 and 65 years old.';
+        }
+    }
+
+    if ($weightKg < 45.0) {
+        $errors[] = 'Minimum weight to donate is 45 kg.';
+    }
+
+    $hemoglobin = isset($d['hemoglobin']) && $d['hemoglobin'] !== '' ? (float)$d['hemoglobin'] : null;
+    if ($hemoglobin !== null && $hemoglobin <= 0) {
+        $errors[] = 'Hemoglobin must be greater than 0.';
+    }
+
+    if ($errors) {
+        return ['success' => false, 'errors' => $errors];
+    }
+
+    $check = $pdo->prepare('SELECT id FROM donors WHERE email = ?');
+    $check->execute([$email]);
+    if ($check->fetch()) {
+        return ['success' => false, 'errors' => ['A donor with this email already exists.']];
+    }
+
+    $userId = isset($d['user_id']) && $d['user_id'] !== '' ? (int)$d['user_id'] : null;
+    $address = isset($d['address']) && trim((string)$d['address']) !== '' ? trim((string)$d['address']) : null;
+
+    $stmt = $pdo->prepare("
+        INSERT INTO donors
+            (user_id, full_name, email, phone, date_of_birth, gender, blood_group, weight_kg, hemoglobin, city, address)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ");
+    $stmt->execute([
+        $userId,
+        trim((string)$d['full_name']),
+        $email,
+        trim((string)$d['phone']),
+        $dob->format('Y-m-d'),
+        $gender,
+        $bloodGroup,
+        $weightKg,
+        $hemoglobin,
+        trim((string)$d['city']),
+        $address,
+    ]);
+
+    return ['success' => true, 'donor_id' => (int)$pdo->lastInsertId()];
+}
+
+// ---------- 5. Hospitals & Patients ----------
+function registerHospital(PDO $pdo, array $d): array
+{
+    $errors = [];
+    foreach (['name', 'contact_person', 'phone', 'city'] as $f) {
+        if (trim((string)($d[$f] ?? '')) === '') {
+            $errors[] = "$f is required.";
+        }
+    }
+    $email = isset($d['email']) && trim((string)$d['email']) !== '' ? strtolower(trim((string)$d['email'])) : null;
+    if ($email !== null && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        $errors[] = 'Invalid email address.';
+    }
+    if ($errors) {
+        return ['success' => false, 'errors' => $errors];
+    }
+
+    $license = isset($d['license_number']) && trim((string)$d['license_number']) !== '' ? trim((string)$d['license_number']) : null;
+    if ($license !== null) {
+        $dup = $pdo->prepare('SELECT id FROM hospitals WHERE license_number = ?');
+        $dup->execute([$license]);
+        if ($dup->fetch()) {
+            return ['success' => false, 'errors' => ['A hospital with this license_number already exists.']];
+        }
+    }
+
+    return runInTransaction($pdo, function () use ($pdo, $d, $email, $license): array {
+        $pdo->prepare("
+            INSERT INTO hospitals
+                (hospital_code, user_id, name, license_number, contact_person, phone, email, address, city, is_verified)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ")->execute([
+            generateTempCode(),
+            isset($d['user_id']) && $d['user_id'] !== '' ? (int)$d['user_id'] : null,
+            trim((string)$d['name']),
+            $license,
+            trim((string)$d['contact_person']),
+            trim((string)$d['phone']),
+            $email,
+            isset($d['address']) && trim((string)$d['address']) !== '' ? trim((string)$d['address']) : null,
+            trim((string)$d['city']),
+            isset($d['is_verified']) ? ((int)(bool)$d['is_verified']) : 1,
+        ]);
+        $hospitalId = (int)$pdo->lastInsertId();
+        $hospitalCode = sprintf('HSP-%04d', $hospitalId);
+        $pdo->prepare('UPDATE hospitals SET hospital_code = ? WHERE id = ?')->execute([$hospitalCode, $hospitalId]);
+
+        return ['success' => true, 'hospital_id' => $hospitalId, 'hospital_code' => $hospitalCode];
+    });
+}
+
+function registerPatient(PDO $pdo, array $d): array
+{
+    $errors = [];
+    if (trim((string)($d['full_name'] ?? '')) === '') {
+        $errors[] = 'full_name is required.';
+    }
+    $bloodGroup = normalizeBloodGroup((string)($d['blood_group'] ?? ''));
+    if ($bloodGroup === null) {
+        $errors[] = 'Invalid blood group.';
+    }
+
+    $dobFormatted = null;
+    if (isset($d['date_of_birth']) && trim((string)$d['date_of_birth']) !== '') {
+        $dob = parseStrictIsoDate((string)$d['date_of_birth']);
+        if (!$dob || $dob > new DateTimeImmutable('today')) {
+            $errors[] = 'Invalid date_of_birth.';
+        } else {
+            $dobFormatted = $dob->format('Y-m-d');
+        }
+    }
+
+    $gender = null;
+    if (isset($d['gender']) && trim((string)$d['gender']) !== '') {
+        $gender = strtolower(trim((string)$d['gender']));
+        if (!in_array($gender, ['male', 'female', 'other'], true)) {
+            $errors[] = 'Invalid gender.';
+        }
+    }
+
+    if ($errors) {
+        return ['success' => false, 'errors' => $errors];
+    }
+
+    return runInTransaction($pdo, function () use ($pdo, $d, $bloodGroup, $dobFormatted, $gender): array {
+        $pdo->prepare("
+            INSERT INTO patients
+                (patient_code, full_name, blood_group, date_of_birth, gender, phone, hospital_id, medical_notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ")->execute([
+            generateTempCode(),
+            trim((string)$d['full_name']),
+            $bloodGroup,
+            $dobFormatted,
+            $gender,
+            isset($d['phone']) && trim((string)$d['phone']) !== '' ? trim((string)$d['phone']) : null,
+            isset($d['hospital_id']) && $d['hospital_id'] !== '' ? (int)$d['hospital_id'] : null,
+            isset($d['medical_notes']) && trim((string)$d['medical_notes']) !== '' ? trim((string)$d['medical_notes']) : null,
+        ]);
+        $patientId = (int)$pdo->lastInsertId();
+        $patientCode = sprintf('PAT-%04d', $patientId);
+        $pdo->prepare('UPDATE patients SET patient_code = ? WHERE id = ?')->execute([$patientCode, $patientId]);
+
+        return ['success' => true, 'patient_id' => $patientId, 'patient_code' => $patientCode];
+    });
+}
+
+// ---------- 6. Eligibility check (gap between donations) ----------
+function isEligibleToDonate(PDO $pdo, int $donorId): array
+{
+    $stmt = $pdo->prepare('
+        SELECT date_of_birth, gender, last_donation_date, is_active, is_deferred, deferral_reason
+        FROM donors
+        WHERE id = ?
+    ');
+    $stmt->execute([$donorId]);
+    $donor = $stmt->fetch();
+
+    if (!$donor) {
+        return ['eligible' => false, 'reason' => 'Donor not found.'];
+    }
+    return evaluateDonorRowEligibility($donor);
+}
+
+// ---------- 7. Record a donation (transaction: donations + blood_stock + donor update) ----------
+function recordDonation(
+    PDO $pdo,
+    int $donorId,
+    int $volumeMl = 350,
+    ?float $hemoglobin = null,
+    ?string $notes = null,
+    ?int $collectedByAdminId = null,
+    ?string $storageLocation = null,
+    ?string $collectedOn = null
+): array {
+    if ($volumeMl <= 0) {
+        return ['success' => false, 'errors' => ['Volume must be greater than 0 mL.']];
+    }
+    if ($hemoglobin !== null && $hemoglobin < 12.5) {
+        return ['success' => false, 'errors' => ['Hemoglobin below the 12.5 g/dL minimum.']];
+    }
+
+    $donationDate = $collectedOn !== null
+        ? parseStrictIsoDate($collectedOn)
+        : new DateTimeImmutable('today');
+    if (!$donationDate) {
+        return ['success' => false, 'errors' => ['Invalid collection date (expected YYYY-MM-DD).']];
+    }
+
+    try {
+        return runInTransaction($pdo, function () use (
+            $pdo,
+            $donorId,
+            $volumeMl,
+            $hemoglobin,
+            $notes,
+            $collectedByAdminId,
+            $storageLocation,
+            $donationDate
+        ): array {
+            $stmt = $pdo->prepare('
+                SELECT id, blood_group, date_of_birth, gender, last_donation_date, is_active, is_deferred, deferral_reason
+                FROM donors
+                WHERE id = ?
+                FOR UPDATE
+            ');
+            $stmt->execute([$donorId]);
+            $donor = $stmt->fetch();
+
+            if (!$donor) {
+                return ['success' => false, 'errors' => ['Donor not found.']];
+            }
+
+            $eligibility = evaluateDonorRowEligibility($donor, $donationDate);
+            if (!$eligibility['eligible']) {
+                return ['success' => false, 'errors' => [$eligibility['reason']]] + $eligibility;
+            }
+
+            $donationDateStr = $donationDate->format('Y-m-d');
+            $expiresOnStr    = $donationDate->modify('+' . DEFAULT_SHELF_LIFE_DAYS . ' days')->format('Y-m-d');
+            $cleanNotes      = $notes !== null && trim($notes) !== '' ? trim($notes) : null;
+            $cleanLocation   = $storageLocation !== null && trim($storageLocation) !== '' ? trim($storageLocation) : null;
+
+            $pdo->prepare('
+                INSERT INTO donations (donor_id, blood_group, donation_date, volume_ml, hemoglobin, collected_by_admin_id, notes)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            ')->execute([
+                $donorId,
+                $donor['blood_group'],
+                $donationDateStr,
+                $volumeMl,
+                $hemoglobin,
+                $collectedByAdminId,
+                $cleanNotes,
+            ]);
+            $donationId = (int)$pdo->lastInsertId();
+
+            $pdo->prepare("
+                INSERT INTO blood_stock
+                    (unit_code, donation_id, donor_id, blood_group, volume_ml, collected_on, expires_on, storage_location, status, notes)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'available', ?)
+            ")->execute([
+                generateTempCode(),
+                $donationId,
+                $donorId,
+                $donor['blood_group'],
+                $volumeMl,
+                $donationDateStr,
+                $expiresOnStr,
+                $cleanLocation,
+                $cleanNotes,
+            ]);
+            $stockId  = (int)$pdo->lastInsertId();
+            $unitCode = sprintf('UNT-%04d', $stockId);
+            $pdo->prepare('UPDATE blood_stock SET unit_code = ? WHERE id = ?')->execute([$unitCode, $stockId]);
+
+            $pdo->prepare('
+                UPDATE donors
+                SET last_donation_date = GREATEST(COALESCE(last_donation_date, ?), ?),
+                    hemoglobin = COALESCE(?, hemoglobin)
+                WHERE id = ?
+            ')->execute([$donationDateStr, $donationDateStr, $hemoglobin, $donorId]);
+
+            return [
+                'success'     => true,
+                'donation_id' => $donationId,
+                'stock_id'    => $stockId,
+                'unit_code'   => $unitCode,
+                'expires_on'  => $expiresOnStr,
+            ];
+        });
+    } catch (Throwable $e) {
+        return ['success' => false, 'errors' => ['Could not record donation.']];
+    }
+}
+
+// ---------- 8. Blood requests & FEFO compatible stock allocation ----------
+function requestBlood(PDO $pdo, array $d): array
+{
+    $bloodGroup = normalizeBloodGroup((string)($d['blood_group'] ?? ''));
+    $unitsReq   = (int)($d['units_requested'] ?? 0);
+    $urgency    = strtolower(trim((string)($d['urgency'] ?? 'routine')));
+    $patientId  = (int)($d['patient_id'] ?? 0);
+    $hospitalId = (int)($d['hospital_id'] ?? 0);
+
+    $errors = [];
+    if ($patientId <= 0) {
+        $errors[] = 'Valid patient_id is required.';
+    }
+    if ($hospitalId <= 0) {
+        $errors[] = 'Valid hospital_id is required.';
+    }
+    if ($bloodGroup === null) {
+        $errors[] = 'Invalid blood group.';
+    }
+    if ($unitsReq <= 0) {
+        $errors[] = 'units_requested must be at least 1.';
+    }
+    if (!in_array($urgency, ['routine', 'urgent', 'emergency'], true)) {
+        $errors[] = 'Invalid urgency level.';
+    }
+    if ($errors) {
+        return ['success' => false, 'errors' => $errors];
+    }
+
+    $allowCompatible = array_key_exists('allow_compatible', $d) ? (bool)$d['allow_compatible'] : true;
+    $allowPartial    = !empty($d['allow_partial']);
+    $requestedBy     = isset($d['requested_by_user_id']) ? (int)$d['requested_by_user_id'] : null;
+    $approvedBy      = isset($d['approved_by_admin_id']) ? (int)$d['approved_by_admin_id'] : null;
+    $notes           = isset($d['notes']) && trim((string)$d['notes']) !== '' ? trim((string)$d['notes']) : null;
+
+    $candidates = $allowCompatible ? COMPATIBLE_DONOR_TYPES[$bloodGroup] : [$bloodGroup];
+    $priority   = array_flip($candidates);
+    $inClause   = implode(',', array_fill(0, count($candidates), '?'));
+
+    return runInTransaction($pdo, function () use (
+        $pdo,
+        $patientId,
+        $hospitalId,
+        $bloodGroup,
+        $unitsReq,
+        $urgency,
+        $allowPartial,
+        $requestedBy,
+        $approvedBy,
+        $notes,
+        $candidates,
+        $priority,
+        $inClause
+    ): array {
+        $checkPatient = $pdo->prepare('SELECT id FROM patients WHERE id = ?');
+        $checkPatient->execute([$patientId]);
+        if (!$checkPatient->fetch()) {
+            return ['success' => false, 'errors' => ['Patient not found.']];
+        }
+
+        $checkHospital = $pdo->prepare('SELECT id FROM hospitals WHERE id = ?');
+        $checkHospital->execute([$hospitalId]);
+        if (!$checkHospital->fetch()) {
+            return ['success' => false, 'errors' => ['Hospital not found.']];
+        }
+
+        $stmt = $pdo->prepare("
+            SELECT id, unit_code, blood_group, expires_on
+            FROM blood_stock
+            WHERE status = 'available'
+              AND expires_on >= CURDATE()
+              AND blood_group IN ($inClause)
+            ORDER BY expires_on ASC, id ASC
+            FOR UPDATE
+        ");
+        $stmt->execute($candidates);
+        $rows = $stmt->fetchAll();
+
+        usort($rows, static function (array $a, array $b) use ($priority): int {
+            $pa = $priority[$a['blood_group']] ?? 99;
+            $pb = $priority[$b['blood_group']] ?? 99;
+            if ($pa !== $pb) {
+                return $pa <=> $pb;
+            }
+            $expCmp = strcmp((string)$a['expires_on'], (string)$b['expires_on']);
+            return $expCmp !== 0 ? $expCmp : ((int)$a['id'] <=> (int)$b['id']);
+        });
+
+        $selected = array_slice($rows, 0, $unitsReq);
+        if (count($selected) < $unitsReq && !$allowPartial) {
+            return [
+                'success' => false,
+                'errors'  => [
+                    sprintf(
+                        'Insufficient compatible stock for %s: requested %d, found %d.',
+                        $bloodGroup,
+                        $unitsReq,
+                        count($selected)
+                    ),
+                ],
+            ];
+        }
+
+        $fulfilled = count($selected);
+        $status = $fulfilled === $unitsReq
+            ? 'fulfilled'
+            : ($fulfilled > 0 ? 'partially_fulfilled' : 'pending');
+
+        $pdo->prepare("
+            INSERT INTO blood_requests
+                (request_code, patient_id, hospital_id, blood_group, units_requested, units_fulfilled, urgency, status, requested_by_user_id, approved_by_admin_id, notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ")->execute([
+            generateTempCode(),
+            $patientId,
+            $hospitalId,
+            $bloodGroup,
+            $unitsReq,
+            $fulfilled,
+            $urgency,
+            $status,
+            $requestedBy,
+            $approvedBy,
+            $notes,
+        ]);
+        $requestId   = (int)$pdo->lastInsertId();
+        $requestCode = sprintf('REQ-%04d', $requestId);
+        $pdo->prepare('UPDATE blood_requests SET request_code = ? WHERE id = ?')->execute([$requestCode, $requestId]);
+
+        $issueStockStmt = $pdo->prepare("UPDATE blood_stock SET status = 'issued' WHERE id = ?");
+        $issueLogStmt   = $pdo->prepare('INSERT INTO unit_issues (request_id, stock_id, issued_by_admin_id) VALUES (?, ?, ?)');
+        $issuedUnits    = [];
+        foreach ($selected as $unit) {
+            $stockId = (int)$unit['id'];
+            $issueStockStmt->execute([$stockId]);
+            $issueLogStmt->execute([$requestId, $stockId, $approvedBy]);
+            $issuedUnits[] = $unit['unit_code'];
+        }
+
+        return [
+            'success'         => true,
+            'request_id'      => $requestId,
+            'request_code'    => $requestCode,
+            'status'          => $status,
+            'units_fulfilled' => $fulfilled,
+            'issued_units'    => $issuedUnits,
+        ];
+    });
+}
+
+// ---------- 9. Find eligible donors by blood group / city ----------
+function findDonors(PDO $pdo, string $bloodGroup, ?string $city = null): array
+{
+    $normalized = normalizeBloodGroup($bloodGroup);
+    if ($normalized === null) {
+        return [];
+    }
+
+    $sql = "
+        SELECT id, full_name, phone, city, blood_group, last_donation_date
+        FROM donors
+        WHERE blood_group = :bg
+          AND is_active = 1
+          AND is_deferred = 0
+          AND date_of_birth BETWEEN DATE_SUB(CURDATE(), INTERVAL 65 YEAR)
+                                AND DATE_SUB(CURDATE(), INTERVAL 18 YEAR)
+          AND (last_donation_date IS NULL
+               OR last_donation_date <= DATE_SUB(CURDATE(),
+                    INTERVAL IF(gender = 'female', 120, 90) DAY))
+    ";
+    $params = [':bg' => $normalized];
+
+    if ($city !== null && trim($city) !== '') {
+        $sql .= ' AND city = :city';
+        $params[':city'] = trim($city);
+    }
+    $sql .= ' ORDER BY last_donation_date IS NULL DESC, last_donation_date ASC';
+
+    $stmt = $pdo->prepare($sql);
+    $stmt->execute($params);
+    return $stmt->fetchAll();
+}
+
+// ---------- 10. Live inventory / blood_stock snapshot ----------
+function getInventory(PDO $pdo): array
+{
+    $rows = $pdo->query("
+        SELECT
+            bg.blood_group,
+            COALESCE(SUM(CASE WHEN bs.status = 'available' AND bs.expires_on >= CURDATE() THEN bs.volume_ml ELSE 0 END), 0) AS units_ml,
+            COUNT(CASE WHEN bs.status = 'available' AND bs.expires_on >= CURDATE() THEN 1 END) AS available_units,
+            bg.low_stock_threshold
+        FROM blood_groups bg
+        LEFT JOIN blood_stock bs ON bs.blood_group = bg.blood_group
+        GROUP BY bg.blood_group, bg.low_stock_threshold
+        ORDER BY FIELD(bg.blood_group, 'O+', 'A+', 'B+', 'AB+', 'O-', 'A-', 'B-', 'AB-'), bg.blood_group
+    ")->fetchAll();
+
+    $donorCounts = array_fill_keys(BLOOD_GROUPS, 0);
+    $donorRows   = $pdo->query("
+        SELECT blood_group, is_active, is_deferred, deferral_reason, date_of_birth, gender, last_donation_date
+        FROM donors
+        WHERE is_active = 1 AND is_deferred = 0
+    ")->fetchAll();
+
+    $today = new DateTimeImmutable('today');
+    foreach ($donorRows as $donor) {
+        $bg = (string)($donor['blood_group'] ?? '');
+        if (!isset($donorCounts[$bg])) {
+            continue;
+        }
+        $elig = evaluateDonorRowEligibility($donor, $today);
+        if (!empty($elig['eligible'])) {
+            $donorCounts[$bg]++;
+        }
+    }
+
+    foreach ($rows as &$row) {
+        $bg = (string)$row['blood_group'];
+        $row['available_donors'] = $donorCounts[$bg] ?? 0;
+    }
+    unset($row);
+
+    return $rows;
+}
+
+function refreshExpiredStock(PDO $pdo): int
+{
+    $stmt = $pdo->prepare("
+        UPDATE blood_stock
+        SET status = 'expired'
+        WHERE status IN ('available', 'reserved')
+          AND expires_on < CURDATE()
+    ");
+    $stmt->execute();
+    return $stmt->rowCount();
+}
+
+// ---------- 10b. Query & management helpers for web application ----------
+function listDonors(PDO $pdo, array $filters = []): array
+{
+    $clauses = [];
+    $params  = [];
+
+    if (!empty($filters['blood_group'])) {
+        $bg = normalizeBloodGroup((string)$filters['blood_group']);
+        if ($bg !== null) {
+            $clauses[] = 'blood_group = ?';
+            $params[]  = $bg;
+        }
+    }
+    if (!empty($filters['city'])) {
+        $clauses[] = 'city LIKE ?';
+        $params[]  = '%' . trim((string)$filters['city']) . '%';
+    }
+    if (!empty($filters['search'])) {
+        $term      = '%' . trim((string)$filters['search']) . '%';
+        $clauses[] = '(full_name LIKE ? OR email LIKE ? OR phone LIKE ?)';
+        $params[]  = $term;
+        $params[]  = $term;
+        $params[]  = $term;
+    }
+
+    $where = $clauses ? 'WHERE ' . implode(' AND ', $clauses) : '';
+    $stmt  = $pdo->prepare("SELECT * FROM donors $where ORDER BY id DESC");
+    $stmt->execute($params);
+    $rows = $stmt->fetchAll();
+
+    $onlyEligible = !empty($filters['eligible_only']);
+    $result = [];
+    foreach ($rows as $row) {
+        $elig = evaluateDonorRowEligibility($row);
+        $row['eligibility'] = $elig;
+        if ($onlyEligible && !$elig['eligible']) {
+            continue;
+        }
+        $result[] = $row;
+    }
+    return $result;
+}
+
+function setDonorDeferral(PDO $pdo, int $donorId, bool $isDeferred, ?string $reason = null): array
+{
+    $cleanReason = $isDeferred ? trim((string)$reason) : null;
+    if ($isDeferred && ($cleanReason === null || $cleanReason === '')) {
+        return ['success' => false, 'errors' => ['Deferral reason is required.']];
+    }
+    $stmt = $pdo->prepare('UPDATE donors SET is_deferred = ?, deferral_reason = ? WHERE id = ?');
+    $stmt->execute([$isDeferred ? 1 : 0, $cleanReason, $donorId]);
+    if ($stmt->rowCount() === 0) {
+        $check = $pdo->prepare('SELECT id FROM donors WHERE id = ?');
+        $check->execute([$donorId]);
+        if (!$check->fetch()) {
+            return ['success' => false, 'errors' => ['Donor not found.']];
+        }
+    }
+    return ['success' => true];
+}
+
+function listHospitals(PDO $pdo, array $filters = []): array
+{
+    $clauses = [];
+    $params  = [];
+    if (!empty($filters['city'])) {
+        $clauses[] = 'city LIKE ?';
+        $params[]  = '%' . trim((string)$filters['city']) . '%';
+    }
+    if (!empty($filters['verified_only'])) {
+        $clauses[] = 'is_verified = 1';
+    }
+    $where = $clauses ? 'WHERE ' . implode(' AND ', $clauses) : '';
+    $stmt  = $pdo->prepare("SELECT * FROM hospitals $where ORDER BY id DESC");
+    $stmt->execute($params);
+    return $stmt->fetchAll();
+}
+
+function verifyHospital(PDO $pdo, int $hospitalId, bool $isVerified): array
+{
+    $stmt = $pdo->prepare('UPDATE hospitals SET is_verified = ? WHERE id = ?');
+    $stmt->execute([$isVerified ? 1 : 0, $hospitalId]);
+    return ['success' => true];
+}
+
+function listPatients(PDO $pdo, array $filters = []): array
+{
+    $clauses = [];
+    $params  = [];
+    if (!empty($filters['blood_group'])) {
+        $bg = normalizeBloodGroup((string)$filters['blood_group']);
+        if ($bg !== null) {
+            $clauses[] = 'p.blood_group = ?';
+            $params[]  = $bg;
+        }
+    }
+    if (!empty($filters['hospital_id'])) {
+        $clauses[] = 'p.hospital_id = ?';
+        $params[]  = (int)$filters['hospital_id'];
+    }
+    $where = $clauses ? 'WHERE ' . implode(' AND ', $clauses) : '';
+    $stmt  = $pdo->prepare("
+        SELECT p.*, h.name AS hospital_name, h.hospital_code
+        FROM patients p
+        LEFT JOIN hospitals h ON h.id = p.hospital_id
+        $where
+        ORDER BY p.id DESC
+    ");
+    $stmt->execute($params);
+    return $stmt->fetchAll();
+}
+
+function listDonations(PDO $pdo, int $limit = 100): array
+{
+    $stmt = $pdo->prepare("
+        SELECT dn.*, d.full_name AS donor_name, d.email AS donor_email,
+               a.full_name AS collected_by_name, a.admin_code
+        FROM donations dn
+        INNER JOIN donors d ON d.id = dn.donor_id
+        LEFT JOIN admin a ON a.id = dn.collected_by_admin_id
+        ORDER BY dn.donation_date DESC, dn.id DESC
+        LIMIT ?
+    ");
+    $stmt->bindValue(1, max(1, $limit), PDO::PARAM_INT);
+    $stmt->execute();
+    return $stmt->fetchAll();
+}
+
+function listBloodStock(PDO $pdo, array $filters = []): array
+{
+    $clauses = [];
+    $params  = [];
+    if (!empty($filters['blood_group'])) {
+        $bg = normalizeBloodGroup((string)$filters['blood_group']);
+        if ($bg !== null) {
+            $clauses[] = 'bs.blood_group = ?';
+            $params[]  = $bg;
+        }
+    }
+    if (!empty($filters['status']) && in_array($filters['status'], ['available', 'reserved', 'issued', 'expired', 'discarded'], true)) {
+        $clauses[] = 'bs.status = ?';
+        $params[]  = $filters['status'];
+    }
+    $where = $clauses ? 'WHERE ' . implode(' AND ', $clauses) : '';
+    $stmt  = $pdo->prepare("
+        SELECT bs.*, d.full_name AS donor_name
+        FROM blood_stock bs
+        INNER JOIN donors d ON d.id = bs.donor_id
+        $where
+        ORDER BY bs.expires_on ASC, bs.id DESC
+    ");
+    $stmt->execute($params);
+    return $stmt->fetchAll();
+}
+
+function discardStockUnit(PDO $pdo, int $stockId, ?string $reason = null): array
+{
+    $stmt = $pdo->prepare('SELECT id, unit_code, status, notes FROM blood_stock WHERE id = ?');
+    $stmt->execute([$stockId]);
+    $unit = $stmt->fetch();
+    if (!$unit) {
+        return ['success' => false, 'errors' => ['Blood stock unit not found.']];
+    }
+    if ($unit['status'] === 'issued') {
+        return ['success' => false, 'errors' => ['Issued units cannot be discarded.']];
+    }
+    $cleanReason = trim((string)$reason);
+    $notes = $unit['notes'];
+    if ($cleanReason !== '') {
+        $notes = $notes ? ($notes . ' | Discarded: ' . $cleanReason) : ('Discarded: ' . $cleanReason);
+    }
+    $pdo->prepare("UPDATE blood_stock SET status = 'discarded', notes = ? WHERE id = ?")
+        ->execute([$notes, $stockId]);
+    return ['success' => true];
+}
+
+function listBloodRequests(PDO $pdo, array $filters = []): array
+{
+    $clauses = [];
+    $params  = [];
+    if (!empty($filters['status']) && in_array($filters['status'], ['pending', 'partially_fulfilled', 'fulfilled', 'cancelled'], true)) {
+        $clauses[] = 'br.status = ?';
+        $params[]  = $filters['status'];
+    }
+    $where = $clauses ? 'WHERE ' . implode(' AND ', $clauses) : '';
+    $stmt  = $pdo->prepare("
+        SELECT br.*,
+               p.full_name AS patient_name,
+               p.patient_code,
+               h.name AS hospital_name,
+               h.hospital_code,
+               a.full_name AS approved_by_name,
+               (
+                   SELECT GROUP_CONCAT(bs.unit_code ORDER BY ui.id SEPARATOR ', ')
+                   FROM unit_issues ui
+                   INNER JOIN blood_stock bs ON bs.id = ui.stock_id
+                   WHERE ui.request_id = br.id
+               ) AS issued_unit_codes
+        FROM blood_requests br
+        INNER JOIN patients p ON p.id = br.patient_id
+        INNER JOIN hospitals h ON h.id = br.hospital_id
+        LEFT JOIN admin a ON a.id = br.approved_by_admin_id
+        $where
+        ORDER BY br.id DESC
+    ");
+    $stmt->execute($params);
+    return $stmt->fetchAll();
+}
+
+function listUsers(PDO $pdo): array
+{
+    return $pdo->query('
+        SELECT id, user_code, username, email, role, is_active, created_at
+        FROM users
+        ORDER BY id ASC
+    ')->fetchAll();
+}
+
+function setUserActive(PDO $pdo, int $userId, bool $isActive): array
+{
+    $pdo->prepare('UPDATE users SET is_active = ? WHERE id = ?')->execute([$isActive ? 1 : 0, $userId]);
+    return ['success' => true];
+}
+
+function listAdmins(PDO $pdo): array
+{
+    return $pdo->query('
+        SELECT a.*, u.username, u.email, u.is_active
+        FROM admin a
+        INNER JOIN users u ON u.id = a.user_id
+        ORDER BY a.id ASC
+    ')->fetchAll();
+}
+
+function getAdminByUserId(PDO $pdo, int $userId): ?array
+{
+    $stmt = $pdo->prepare('SELECT * FROM admin WHERE user_id = ?');
+    $stmt->execute([$userId]);
+    $row = $stmt->fetch();
+    return $row ?: null;
+}
+
+function getDashboardStats(PDO $pdo): array
+{
+    $inventory = getInventory($pdo);
+    $totalUnits = 0;
+    $totalMl = 0;
+    $lowStockGroups = 0;
+    foreach ($inventory as $row) {
+        $units = (int)$row['available_units'];
+        $totalUnits += $units;
+        $totalMl += (int)$row['units_ml'];
+        if ($units < (int)$row['low_stock_threshold']) {
+            $lowStockGroups++;
+        }
+    }
+
+    $expiringSoon = (int)$pdo->query("
+        SELECT COUNT(*)
+        FROM blood_stock
+        WHERE status = 'available'
+          AND expires_on BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 7 DAY)
+    ")->fetchColumn();
+
+    return [
+        'total_donors'       => (int)$pdo->query('SELECT COUNT(*) FROM donors')->fetchColumn(),
+        'total_hospitals'    => (int)$pdo->query('SELECT COUNT(*) FROM hospitals')->fetchColumn(),
+        'total_patients'     => (int)$pdo->query('SELECT COUNT(*) FROM patients')->fetchColumn(),
+        'total_donations'    => (int)$pdo->query('SELECT COUNT(*) FROM donations')->fetchColumn(),
+        'available_units'    => $totalUnits,
+        'available_ml'       => $totalMl,
+        'expiring_soon'      => $expiringSoon,
+        'low_stock_groups'   => $lowStockGroups,
+        'pending_requests'   => (int)$pdo->query("SELECT COUNT(*) FROM blood_requests WHERE status IN ('pending','partially_fulfilled')")->fetchColumn(),
+        'fulfilled_requests' => (int)$pdo->query("SELECT COUNT(*) FROM blood_requests WHERE status = 'fulfilled'")->fetchColumn(),
+        'total_requests'     => (int)$pdo->query('SELECT COUNT(*) FROM blood_requests')->fetchColumn(),
+        'issued_units'       => (int)$pdo->query("SELECT COUNT(*) FROM blood_stock WHERE status = 'issued'")->fetchColumn(),
+        'cities_covered'     => (int)$pdo->query("
+            SELECT COUNT(DISTINCT LOWER(TRIM(city)))
+            FROM (
+                SELECT city FROM donors WHERE city IS NOT NULL AND TRIM(city) <> ''
+                UNION ALL
+                SELECT city FROM hospitals WHERE city IS NOT NULL AND TRIM(city) <> ''
+            ) AS all_cities
+        ")->fetchColumn(),
+        'inventory'          => $inventory,
+    ];
+}
+
+// ---------- 11. Idempotent sample seed data across all 9 tables ----------
+function seedSampleData(PDO $pdo): bool
+{
+    $hasDonors = (int)$pdo->query('SELECT COUNT(*) FROM donors')->fetchColumn() > 0;
+    if ($hasDonors) {
+        return false;
+    }
+
+    $adminId = $pdo->query('SELECT id FROM admin ORDER BY id ASC LIMIT 1')->fetchColumn();
+    if (!$adminId) {
+        $admRes = createAdmin($pdo, [
+            'full_name'      => 'Dr. Elena Vance',
+            'username'       => 'bloodbank_admin',
+            'password'       => 'SeedAdmin!2026',
+            'email'          => 'admin@bloodbank.example.org',
+            'department'     => 'Operations',
+            'phone'          => '9800000001',
+            'is_super_admin' => true,
+        ]);
+        $adminId = $admRes['admin_id'] ?? null;
+    }
+
+    $hospRes = registerHospital($pdo, [
+        'name'           => 'Metro General Hospital',
+        'license_number' => 'LIC-HOSP-101',
+        'contact_person' => 'Dr. Marcus Lin',
+        'phone'          => '9800000101',
+        'email'          => 'blooddesk@metrogeneral.example.org',
+        'city'           => 'Ahmedabad',
+    ]);
+    $hospitalId = (int)($hospRes['hospital_id'] ?? 0);
+
+    $patRes = registerPatient($pdo, [
+        'full_name'     => 'Samuel Brooks',
+        'blood_group'   => 'O+',
+        'date_of_birth' => '1982-06-15',
+        'gender'        => 'male',
+        'phone'         => '9800000201',
+        'hospital_id'   => $hospitalId ?: null,
+        'medical_notes' => 'Scheduled surgical reserve',
+    ]);
+    $patientId = (int)($patRes['patient_id'] ?? 0);
+
+    $donorRes = registerDonor($pdo, [
+        'full_name'     => 'Riya Patel',
+        'email'         => 'riya@example.com',
+        'phone'         => '9876543210',
+        'date_of_birth' => '1998-04-12',
+        'gender'        => 'female',
+        'blood_group'   => 'O+',
+        'weight_kg'     => 58,
+        'hemoglobin'    => 13.2,
+        'city'          => 'Ahmedabad',
+    ]);
+    if (!empty($donorRes['success'])) {
+        recordDonation(
+            $pdo,
+            (int)$donorRes['donor_id'],
+            350,
+            13.2,
+            'Initial seed unit',
+            $adminId ? (int)$adminId : null,
+            'Fridge-O1'
+        );
+    }
+
+    $donor2Res = registerDonor($pdo, [
+        'full_name'     => 'Aarav Sharma',
+        'email'         => 'aarav@example.com',
+        'phone'         => '9876543211',
+        'date_of_birth' => '1995-08-20',
+        'gender'        => 'male',
+        'blood_group'   => 'O-',
+        'weight_kg'     => 72,
+        'hemoglobin'    => 14.5,
+        'city'          => 'Ahmedabad',
+    ]);
+    if (!empty($donor2Res['success'])) {
+        recordDonation(
+            $pdo,
+            (int)$donor2Res['donor_id'],
+            450,
+            14.5,
+            'Universal O- seed unit',
+            $adminId ? (int)$adminId : null,
+            'Fridge-O2'
+        );
+    }
+
+    if ($patientId > 0 && $hospitalId > 0) {
+        requestBlood($pdo, [
+            'patient_id'           => $patientId,
+            'hospital_id'          => $hospitalId,
+            'blood_group'          => 'O+',
+            'units_requested'      => 1,
+            'urgency'              => 'routine',
+            'approved_by_admin_id' => $adminId ? (int)$adminId : null,
+            'notes'                => 'Initial seeded blood request',
+        ]);
+    }
+
+    return true;
+}
+
+// ---------- Example usage (remove in production) ----------
+/*
+$pdo = getDB();
+setupDonorProgram($pdo, [
+    'admin_username'   => 'chief_admin',
+    'admin_password'   => 'ChangeMe!2026',
+    'seed_sample_data' => false,
+]);
+
+$res = registerDonor($pdo, [
+    'full_name'     => 'Riya Patel',
+    'email'         => 'riya@example.com',
+    'phone'         => '9876543210',
+    'date_of_birth' => '1998-04-12',
+    'gender'        => 'female',
+    'blood_group'   => 'O+',
+    'weight_kg'     => 58,
+    'city'          => 'Ahmedabad',
+]);
+
+if ($res['success']) {
+    print_r(recordDonation($pdo, $res['donor_id'], 350, 13.2, null, null, 'Fridge-O1'));
+}
+print_r(findDonors($pdo, 'O+', 'Ahmedabad'));
+print_r(getInventory($pdo));
+*/
