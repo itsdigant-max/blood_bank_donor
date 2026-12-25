@@ -5,15 +5,6 @@ require_once __DIR__ . '/includes/layout.php';
 $pdo  = ensureDatabaseReady();
 $user = requireAuth($pdo);
 
-if (!isStaffOrAdmin($user)) {
-    require_once __DIR__ . '/includes/portal_views.php';
-    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-        handleSelfServicePortalPost($pdo, $user);
-    }
-    renderSelfServicePortal($pdo, $user);
-    exit;
-}
-
 $stats = getDashboardStats($pdo);
 $recentDonations = listDonations($pdo, 5);
 $recentRequests  = array_slice(listBloodRequests($pdo), 0, 5);
@@ -156,11 +147,11 @@ renderHeader('Life Line Blood Bank Dashboard', 'dashboard', $user);
         <p>Join thousands of donors who are making a difference every day. Your donation can save up to three lives!</p>
     </div>
     <div class="cta-actions">
-        <a href="donors.php" class="cta-btn cta-btn-gold">
+        <a href="<?= isStaffOrAdmin($user) ? 'donors.php' : 'donations.php' ?>" class="cta-btn cta-btn-gold">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 21s-7-4.35-9.33-8.36C.8 9.43 2.55 5 6.5 5c2.24 0 4.02 1.15 5.5 3 1.48-1.85 3.26-3 5.5-3 3.95 0 5.7 4.43 3.83 7.64C19 16.65 12 21 12 21z"/>
             </svg>
-            <span>Become a Donor</span>
+            <span><?= isStaffOrAdmin($user) ? 'Become a Donor' : 'Donate Blood' ?></span>
         </a>
         <a href="blood_requests.php" class="cta-btn cta-btn-outline">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

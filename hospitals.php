@@ -3,7 +3,7 @@ require_once __DIR__ . '/includes/bootstrap.php';
 require_once __DIR__ . '/includes/layout.php';
 
 $pdo     = ensureDatabaseReady();
-$user    = requireAuth($pdo, ['admin', 'staff']);
+$user    = requireAuth($pdo);
 $isAdmin = isAdminUser($user);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {

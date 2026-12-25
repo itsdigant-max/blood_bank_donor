@@ -5,25 +5,18 @@
 
 function renderHeader(string $pageTitle, string $activeNav = '', ?array $user = null): void
 {
-    if ($user && !isStaffOrAdmin($user)) {
-        $navItems = [
-            'dashboard'   => ['label' => 'User Portal', 'href' => 'index.php'],
-            'blood_stock' => ['label' => 'Blood Availability', 'href' => 'blood_stock.php'],
-        ];
-    } else {
-        $navItems = [
-            'dashboard'      => ['label' => 'Dashboard', 'href' => 'index.php'],
-            'donors'         => ['label' => 'Donors', 'href' => 'donors.php'],
-            'donations'      => ['label' => 'Donations', 'href' => 'donations.php'],
-            'blood_stock'    => ['label' => 'Blood Stock', 'href' => 'blood_stock.php'],
-            'patients'       => ['label' => 'Patients', 'href' => 'patients.php'],
-            'hospitals'      => ['label' => 'Hospitals', 'href' => 'hospitals.php'],
-            'blood_requests' => ['label' => 'Blood Requests', 'href' => 'blood_requests.php'],
-        ];
-        if (isAdminUser($user)) {
-            $navItems['manage_records'] = ['label' => 'Manage Records', 'href' => 'manage_records.php'];
-            $navItems['users'] = ['label' => 'Users & Admin', 'href' => 'users.php'];
-        }
+    $navItems = [
+        'dashboard'      => ['label' => 'Dashboard', 'href' => 'index.php'],
+        'donors'         => ['label' => 'Donors', 'href' => 'donors.php'],
+        'donations'      => ['label' => 'Donations', 'href' => 'donations.php'],
+        'blood_stock'    => ['label' => 'Blood Stock', 'href' => 'blood_stock.php'],
+        'patients'       => ['label' => 'Patients', 'href' => 'patients.php'],
+        'hospitals'      => ['label' => 'Hospitals', 'href' => 'hospitals.php'],
+        'blood_requests' => ['label' => 'Blood Requests', 'href' => 'blood_requests.php'],
+    ];
+    if (isAdminUser($user)) {
+        $navItems['manage_records'] = ['label' => 'Manage Records', 'href' => 'manage_records.php'];
+        $navItems['users'] = ['label' => 'Users & Admin', 'href' => 'users.php'];
         $navItems['setup'] = ['label' => 'Setup', 'href' => 'setup.php'];
     }
 

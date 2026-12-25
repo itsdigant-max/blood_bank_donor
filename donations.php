@@ -2,11 +2,17 @@
 require_once __DIR__ . '/includes/bootstrap.php';
 require_once __DIR__ . '/includes/layout.php';
 
-$pdo  = ensureDatabaseReady();
-$user = requireAuth($pdo, ['admin', 'staff']);
+$pdo            = ensureDatabaseReady();
+$user           = requireAuth($pdo);
+$isStaffOrAdmin = isStaffOrAdmin($user);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     requireValidCsrf('donations.php');
+
+    if (!$isStaffOrAdmin) {
+        require_once __DIR__ . '/includes/portal_views.php';
+        handleSelfDonatePost($pdo, $user, 'donations.php');
+    }
 
     $donorId  = (int)($_POST['donor_id'] ?? 0);
     $volumeMl = (int)($_POST['volume_ml'] ?? 350);
@@ -45,6 +51,12 @@ $donations       = listDonations($pdo, 100);
 renderHeader('Donations & Collection', 'donations', $user);
 ?>
 
+<?php if (!$isStaffOrAdmin): ?>
+    <?php
+    require_once __DIR__ . '/includes/portal_views.php';
+    renderSelfDonateCard($pdo, $user, 'donations.php');
+    ?>
+<?php else: ?>
 <div class="card">
     <h2>Record Whole-Blood Donation</h2>
     <form method="post" action="donations.php" class="form-grid">
@@ -86,6 +98,7 @@ renderHeader('Donations & Collection', 'donations', $user);
         </div>
     </form>
 </div>
+<?php endif; ?>
 
 <div class="card">
     <h2>Donation History (<?= count($donations) ?>)</h2>

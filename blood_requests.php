@@ -2,11 +2,18 @@
 require_once __DIR__ . '/includes/bootstrap.php';
 require_once __DIR__ . '/includes/layout.php';
 
-$pdo  = ensureDatabaseReady();
-$user = requireAuth($pdo, ['admin', 'staff']);
+$pdo            = ensureDatabaseReady();
+$user           = requireAuth($pdo);
+$isStaffOrAdmin = isStaffOrAdmin($user);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     requireValidCsrf('blood_requests.php');
+
+    if (!$isStaffOrAdmin) {
+        require_once __DIR__ . '/includes/portal_views.php';
+        $mode = (string)($_POST['mode'] ?? 'patient');
+        handleSelfRequestPost($pdo, $user, $mode, 'blood_requests.php');
+    }
 
     $res = requestBlood($pdo, [
         'patient_id'           => (int)($_POST['patient_id'] ?? 0),
@@ -37,13 +44,20 @@ $selectedPatientId  = (int)($_GET['patient_id'] ?? 0);
 $selectedHospitalId = (int)($_GET['hospital_id'] ?? 0);
 $selectedBloodGroup = (string)($_GET['blood_group'] ?? '');
 $statusFilter       = $_GET['status'] ?? '';
+$requestMode        = (string)($_GET['mode'] ?? 'patient');
 $requests           = listBloodRequests($pdo, ['status' => $statusFilter]);
-$patients           = listPatients($pdo);
-$hospitals          = listHospitals($pdo);
+$patients           = $isStaffOrAdmin ? listPatients($pdo) : [];
+$hospitals          = $isStaffOrAdmin ? listHospitals($pdo) : [];
 
 renderHeader('Blood Requests & FEFO Issuing', 'blood_requests', $user);
 ?>
 
+<?php if (!$isStaffOrAdmin): ?>
+    <?php
+    require_once __DIR__ . '/includes/portal_views.php';
+    renderSelfBloodRequestCard($pdo, $user, $requestMode, 'blood_requests.php');
+    ?>
+<?php else: ?>
 <div class="card">
     <h2>Submit &amp; Fulfill Blood Request</h2>
     <form method="post" action="blood_requests.php" class="form-grid">
@@ -107,6 +121,7 @@ renderHeader('Blood Requests & FEFO Issuing', 'blood_requests', $user);
         </div>
     </form>
 </div>
+<?php endif; ?>
 
 <div class="card">
     <h2>Blood Request History (<?= count($requests) ?>)</h2>

@@ -3,7 +3,7 @@ require_once __DIR__ . '/includes/bootstrap.php';
 require_once __DIR__ . '/includes/layout.php';
 
 $pdo     = ensureDatabaseReady();
-$user    = requireAuth($pdo, ['admin', 'staff']);
+$user    = requireAuth($pdo);
 $isAdmin = isAdminUser($user);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -164,10 +164,10 @@ renderHeader('Patients Registry', 'patients', $user);
                     <td><?= e($p['hospital_name'] ?? '-') ?></td>
                     <td><?= e($p['medical_notes'] ?? '-') ?></td>
                     <td>
-                        <div class="inline-form">
-                            <a href="blood_requests.php?patient_id=<?= e($p['id']) ?>&amp;hospital_id=<?= e($p['hospital_id'] ?? '') ?>&amp;blood_group=<?= urlencode((string)$p['blood_group']) ?>"
-                               class="btn btn-sm btn-secondary">Request Blood</a>
-                            <?php if ($isAdmin): ?>
+                        <?php if ($isAdmin): ?>
+                            <div class="inline-form">
+                                <a href="blood_requests.php?patient_id=<?= e($p['id']) ?>&amp;hospital_id=<?= e($p['hospital_id'] ?? '') ?>&amp;blood_group=<?= urlencode((string)$p['blood_group']) ?>"
+                                   class="btn btn-sm btn-secondary">Request Blood</a>
                                 <a href="manage_records.php?tab=patients&amp;edit=<?= e($p['id']) ?>" class="btn btn-sm btn-secondary">Edit</a>
                                 <form method="post" action="patients.php" class="inline-form"
                                       onsubmit="return confirm('Delete patient <?= e($p['full_name']) ?> (<?= e($p['patient_code']) ?>)? Any linked blood requests for this patient will also be removed.');">
@@ -176,8 +176,13 @@ renderHeader('Patients Registry', 'patients', $user);
                                     <input type="hidden" name="patient_id" value="<?= e($p['id']) ?>">
                                     <button type="submit" class="btn btn-sm btn-danger">Delete</button>
                                 </form>
-                            <?php endif; ?>
-                        </div>
+                            </div>
+                        <?php elseif (isStaffOrAdmin($user)): ?>
+                            <a href="blood_requests.php?patient_id=<?= e($p['id']) ?>&amp;hospital_id=<?= e($p['hospital_id'] ?? '') ?>&amp;blood_group=<?= urlencode((string)$p['blood_group']) ?>"
+                               class="btn btn-sm btn-secondary">Request Blood</a>
+                        <?php else: ?>
+                            <span class="muted">Admin only</span>
+                        <?php endif; ?>
                     </td>
                 </tr>
             <?php endforeach; ?>

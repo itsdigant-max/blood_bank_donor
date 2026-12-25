@@ -45,10 +45,9 @@ renderHeader('Blood Stock Inventory', 'blood_stock', $user);
             </form>
         <?php endif; ?>
     </div>
-    <?php renderBloodGroupCards($inventory, true, $isStaffOrAdmin); ?>
+    <?php renderBloodGroupCards($inventory, true, true); ?>
 </section>
 
-<?php if ($isStaffOrAdmin): ?>
 <div class="card">
     <h2>Blood Stock Units (<?= count($units) ?>)</h2>
     <form method="get" action="blood_stock.php" class="form-grid" style="margin-bottom: 1rem;">
@@ -87,12 +86,14 @@ renderHeader('Blood Stock Inventory', 'blood_stock', $user);
                     <th>Expires</th>
                     <th>Location</th>
                     <th>Status</th>
-                    <th>Actions</th>
+                    <?php if ($isStaffOrAdmin): ?>
+                        <th>Actions</th>
+                    <?php endif; ?>
                 </tr>
             </thead>
             <tbody>
             <?php if (!$units): ?>
-                <tr><td colspan="9" class="muted">No blood stock units found.</td></tr>
+                <tr><td colspan="<?= $isStaffOrAdmin ? '9' : '8' ?>" class="muted">No blood stock units found.</td></tr>
             <?php endif; ?>
             <?php foreach ($units as $u): ?>
                 <tr>
@@ -104,25 +105,26 @@ renderHeader('Blood Stock Inventory', 'blood_stock', $user);
                     <td><?= e($u['expires_on']) ?></td>
                     <td><?= e($u['storage_location'] ?? '-') ?></td>
                     <td><span class="badge badge-<?= e($u['status']) ?>"><?= e($u['status']) ?></span></td>
-                    <td>
-                        <?php if ($u['status'] !== 'issued' && $u['status'] !== 'discarded'): ?>
-                            <form method="post" action="blood_stock.php" class="inline-form">
-                                <?= csrfField() ?>
-                                <input type="hidden" name="action" value="discard">
-                                <input type="hidden" name="stock_id" value="<?= e($u['id']) ?>">
-                                <input type="text" name="reason" placeholder="Reason" style="width:110px;">
-                                <button type="submit" class="btn btn-sm btn-secondary">Discard</button>
-                            </form>
-                        <?php else: ?>
-                            <span class="muted">-</span>
-                        <?php endif; ?>
-                    </td>
+                    <?php if ($isStaffOrAdmin): ?>
+                        <td>
+                            <?php if ($u['status'] !== 'issued' && $u['status'] !== 'discarded'): ?>
+                                <form method="post" action="blood_stock.php" class="inline-form">
+                                    <?= csrfField() ?>
+                                    <input type="hidden" name="action" value="discard">
+                                    <input type="hidden" name="stock_id" value="<?= e($u['id']) ?>">
+                                    <input type="text" name="reason" placeholder="Reason" style="width:110px;">
+                                    <button type="submit" class="btn btn-sm btn-secondary">Discard</button>
+                                </form>
+                            <?php else: ?>
+                                <span class="muted">-</span>
+                            <?php endif; ?>
+                        </td>
+                    <?php endif; ?>
                 </tr>
             <?php endforeach; ?>
             </tbody>
         </table>
     </div>
 </div>
-<?php endif; ?>
 
 <?php renderFooter(); ?>
