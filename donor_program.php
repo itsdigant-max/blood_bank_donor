@@ -53,20 +53,33 @@ function getDB(array $config = []): PDO
     $pass    = (string)($merged['pass'] ?? (getenv('DB_PASS') !== false ? getenv('DB_PASS') : ''));
     $charset = (string)($merged['charset'] ?? 'utf8mb4');
 
-    if (!preg_match('/^[A-Za-z0-9_]+$/', $db)) {
+    if (!preg_match('/^[A-Za-z0-9_-]+$/', $db)) {
         throw new InvalidArgumentException('Invalid database name.');
     }
 
-    $root = new PDO("mysql:host=$host;port=$port;charset=$charset", $user, $pass, [
-        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-    ]);
-    $root->exec("CREATE DATABASE IF NOT EXISTS `$db` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
-
-    return new PDO("mysql:host=$host;port=$port;dbname=$db;charset=$charset", $user, $pass, [
+    $options = [
         PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
         PDO::ATTR_EMULATE_PREPARES   => false,
-    ]);
+    ];
+
+    try {
+        return new PDO("mysql:host=$host;port=$port;dbname=$db;charset=$charset", $user, $pass, $options);
+    } catch (PDOException $e) {
+        $driverCode  = $e->errorInfo[1] ?? null;
+        $isUnknownDb = $driverCode === 1049 || str_contains($e->getMessage(), '[1049]');
+        if (!$isUnknownDb) {
+            throw $e;
+        }
+
+        // Fall back to creating the schema on fresh local setups (e.g., XAMPP) with CREATE DATABASE rights.
+        $root = new PDO("mysql:host=$host;port=$port;charset=$charset", $user, $pass, [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        ]);
+        $root->exec("CREATE DATABASE IF NOT EXISTS `$db` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
+
+        return new PDO("mysql:host=$host;port=$port;dbname=$db;charset=$charset", $user, $pass, $options);
+    }
 }
 
 function isDatabaseInitialized(PDO $pdo): bool
