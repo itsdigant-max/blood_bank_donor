@@ -73,6 +73,7 @@ renderHeader('Users & Admin Management', 'users', $user);
             <div class="form-group">
                 <label for="u_role">Role</label>
                 <select id="u_role" name="role">
+                    <option value="user">User</option>
                     <option value="staff">Staff</option>
                     <option value="hospital">Hospital</option>
                     <option value="donor">Donor</option>

@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS users (
     username      VARCHAR(50)  NOT NULL UNIQUE,
     email         VARCHAR(150) NULL UNIQUE,
     password_hash VARCHAR(255) NOT NULL,
-    role          ENUM('admin','staff','donor','patient','hospital') NOT NULL DEFAULT 'donor',
+    role          ENUM('admin','staff','user','donor','patient','hospital') NOT NULL DEFAULT 'user',
     is_active     TINYINT(1)   NOT NULL DEFAULT 1,
     created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -194,7 +194,7 @@ CREATE TABLE IF NOT EXISTS unit_issues (
 CREATE TABLE IF NOT EXISTS email_otps (
     id           INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     email        VARCHAR(150) NOT NULL,
-    role         ENUM('donor','patient','hospital') NOT NULL,
+    role         ENUM('user','donor','patient','hospital') NOT NULL DEFAULT 'user',
     otp_hash     VARCHAR(255) NOT NULL,
     payload_json MEDIUMTEXT   NOT NULL,
     attempts     TINYINT UNSIGNED NOT NULL DEFAULT 0,

@@ -107,7 +107,7 @@ function ensurePortalSchema(PDO $pdo): void
         CREATE TABLE IF NOT EXISTS email_otps (
             id           INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
             email        VARCHAR(150) NOT NULL,
-            role         ENUM('donor','patient','hospital') NOT NULL,
+            role         ENUM('user','donor','patient','hospital') NOT NULL DEFAULT 'user',
             otp_hash     VARCHAR(255) NOT NULL,
             payload_json MEDIUMTEXT   NOT NULL,
             attempts     TINYINT UNSIGNED NOT NULL DEFAULT 0,
@@ -118,6 +118,20 @@ function ensurePortalSchema(PDO $pdo): void
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     ");
 
+    $otpRoleCol = $pdo->query("
+        SELECT COLUMN_TYPE
+        FROM information_schema.columns
+        WHERE table_schema = DATABASE()
+          AND table_name = 'email_otps'
+          AND column_name = 'role'
+    ")->fetchColumn();
+    if (is_string($otpRoleCol) && !str_contains($otpRoleCol, "'user'")) {
+        $pdo->exec("
+            ALTER TABLE email_otps
+            MODIFY COLUMN role ENUM('user','donor','patient','hospital') NOT NULL DEFAULT 'user'
+        ");
+    }
+
     $roleCol = $pdo->query("
         SELECT COLUMN_TYPE
         FROM information_schema.columns
@@ -125,10 +139,10 @@ function ensurePortalSchema(PDO $pdo): void
           AND table_name = 'users'
           AND column_name = 'role'
     ")->fetchColumn();
-    if (is_string($roleCol) && !str_contains($roleCol, "'patient'")) {
+    if (is_string($roleCol) && (!str_contains($roleCol, "'patient'") || !str_contains($roleCol, "'user'"))) {
         $pdo->exec("
             ALTER TABLE users
-            MODIFY COLUMN role ENUM('admin','staff','donor','patient','hospital') NOT NULL DEFAULT 'donor'
+            MODIFY COLUMN role ENUM('admin','staff','user','donor','patient','hospital') NOT NULL DEFAULT 'user'
         ");
     }
 
@@ -246,7 +260,7 @@ function setupDonorProgram(PDO $pdo, array $options = []): array
             username      VARCHAR(50)  NOT NULL UNIQUE,
             email         VARCHAR(150) NULL UNIQUE,
             password_hash VARCHAR(255) NOT NULL,
-            role          ENUM('admin','staff','donor','patient','hospital') NOT NULL DEFAULT 'donor',
+            role          ENUM('admin','staff','user','donor','patient','hospital') NOT NULL DEFAULT 'user',
             is_active     TINYINT(1)   NOT NULL DEFAULT 1,
             created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -510,7 +524,7 @@ function createUser(PDO $pdo, array $d): array
     if (strlen($password) < 6 || trim($password) === '') {
         $errors[] = 'password must be at least 6 characters.';
     }
-    if (!in_array($role, ['admin', 'staff', 'donor', 'patient', 'hospital'], true)) {
+    if (!in_array($role, ['admin', 'staff', 'user', 'donor', 'patient', 'hospital'], true)) {
         $errors[] = 'Invalid role.';
     }
     if ($email !== null && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
@@ -1663,6 +1677,10 @@ function listBloodRequests(PDO $pdo, array $filters = []): array
         $clauses[] = 'br.hospital_id = ?';
         $params[]  = (int)$filters['hospital_id'];
     }
+    if (!empty($filters['requested_by_user_id'])) {
+        $clauses[] = 'br.requested_by_user_id = ?';
+        $params[]  = (int)$filters['requested_by_user_id'];
+    }
     $where = $clauses ? 'WHERE ' . implode(' AND ', $clauses) : '';
     $stmt  = $pdo->prepare("
         SELECT br.*,
@@ -1836,7 +1854,7 @@ function initiateEmailOtpRegistration(PDO $pdo, string $role, array $input): arr
     ensurePortalSchema($pdo);
 
     $role = strtolower(trim($role));
-    if (!in_array($role, ['donor', 'patient', 'hospital'], true)) {
+    if (!in_array($role, ['user', 'donor', 'patient', 'hospital'], true)) {
         return ['success' => false, 'errors' => ['Invalid account type.']];
     }
 
@@ -1864,10 +1882,20 @@ function initiateEmailOtpRegistration(PDO $pdo, string $role, array $input): arr
         return ['success' => false, 'errors' => ['An account with this email already exists. Please sign in instead.']];
     }
 
-    $profileData = [];
+    $profileData   = [];
     $recipientName = 'Member';
 
-    if ($role === 'donor') {
+    if ($role === 'user') {
+        $fullName = trim((string)($input['full_name'] ?? ''));
+        if ($fullName === '') {
+            return ['success' => false, 'errors' => ['Full name is required.']];
+        }
+        $profileData = [
+            'full_name' => $fullName,
+            'phone'     => trim((string)($input['phone'] ?? '')) !== '' ? trim((string)$input['phone']) : null,
+        ];
+        $recipientName = $fullName;
+    } elseif ($role === 'donor') {
         $input['email'] = $email;
         $validated = validateDonorInput($input);
         if ($validated['errors']) {
@@ -2026,6 +2054,173 @@ function verifyEmailOtpRegistration(PDO $pdo, int $otpId, string $email, string 
             return ['success' => true, 'user' => $createdUser];
         });
     } catch (Throwable $e) {
+        return ['success' => false, 'errors' => [$e->getMessage()]];
+    }
+}
+
+function submitUserBloodDonation(PDO $pdo, array $user, array $input): array
+{
+    $userId = (int)($user['id'] ?? 0);
+    if ($userId <= 0) {
+        return ['success' => false, 'errors' => ['User session not found.']];
+    }
+
+    $volumeMl = (int)($input['volume_ml'] ?? 450);
+    $hbRaw    = trim((string)($input['hemoglobin'] ?? ''));
+    $hb       = $hbRaw !== '' ? (float)$hbRaw : null;
+    $dateRaw  = trim((string)($input['collected_on'] ?? ''));
+    $location = trim((string)($input['storage_location'] ?? ''));
+    $notes    = trim((string)($input['notes'] ?? ''));
+
+    try {
+        return runInTransaction($pdo, function () use ($pdo, $user, $userId, $input, $volumeMl, $hb, $dateRaw, $location, $notes): array {
+            $donor = getDonorByUserId($pdo, $userId);
+            if (!$donor) {
+                $userEmail = strtolower(trim((string)($user['email'] ?? '')));
+                if ($userEmail === '') {
+                    throw new RuntimeException('Your user account must have an email address to register as a donor.');
+                }
+                $donorInput            = $input;
+                $donorInput['email']   = $userEmail;
+                $donorInput['user_id'] = $userId;
+                $regRes                = registerDonor($pdo, $donorInput);
+                if (empty($regRes['success'])) {
+                    throw new RuntimeException(implode(' ', $regRes['errors'] ?? ['Could not create donor profile.']));
+                }
+                $donorId = (int)$regRes['donor_id'];
+            } else {
+                $donorId = (int)$donor['id'];
+            }
+
+            $donRes = recordDonation(
+                $pdo,
+                $donorId,
+                $volumeMl,
+                $hb,
+                $notes !== '' ? $notes : null,
+                null,
+                $location !== '' ? $location : 'User Self-Logged',
+                $dateRaw !== '' ? $dateRaw : null
+            );
+            if (empty($donRes['success'])) {
+                throw new RuntimeException(implode(' ', $donRes['errors'] ?? ['Could not record donation.']));
+            }
+            return $donRes;
+        });
+    } catch (RuntimeException $e) {
+        return ['success' => false, 'errors' => [$e->getMessage()]];
+    }
+}
+
+function submitUserBloodRequest(PDO $pdo, array $user, string $mode, array $input): array
+{
+    $userId = (int)($user['id'] ?? 0);
+    if ($userId <= 0) {
+        return ['success' => false, 'errors' => ['User session not found.']];
+    }
+
+    try {
+        return runInTransaction($pdo, function () use ($pdo, $user, $userId, $mode, $input): array {
+            if ($mode === 'patient') {
+                $patient = getPatientByUserId($pdo, $userId);
+                if (!$patient) {
+                    $patInput                = $input;
+                    $patInput['user_id']     = $userId;
+                    $patInput['full_name']   = trim((string)($input['patient_name'] ?? ($input['full_name'] ?? '')));
+                    $patInput['blood_group'] = (string)($input['patient_blood_group'] ?? ($input['blood_group'] ?? ''));
+                    $patRes                  = registerPatient($pdo, $patInput);
+                    if (empty($patRes['success'])) {
+                        throw new RuntimeException(implode(' ', $patRes['errors'] ?? ['Could not save patient details.']));
+                    }
+                    $patientId = (int)$patRes['patient_id'];
+                    $patientBg = (string)$patInput['blood_group'];
+                } else {
+                    $patientId = (int)$patient['id'];
+                    $patientBg = (string)$patient['blood_group'];
+                }
+
+                $reqRes = requestBlood($pdo, [
+                    'patient_id'           => $patientId,
+                    'hospital_id'          => (int)($input['hospital_id'] ?? 0),
+                    'blood_group'          => (string)($input['blood_group'] ?? $patientBg),
+                    'units_requested'      => (int)($input['units_requested'] ?? 1),
+                    'urgency'              => (string)($input['urgency'] ?? 'routine'),
+                    'allow_compatible'     => !empty($input['allow_compatible']),
+                    'allow_partial'        => !empty($input['allow_partial']),
+                    'requested_by_user_id' => $userId,
+                    'notes'                => $input['notes'] ?? null,
+                ]);
+                if (empty($reqRes['success'])) {
+                    throw new RuntimeException(implode(' ', $reqRes['errors'] ?? ['Could not submit blood request.']));
+                }
+                return $reqRes;
+            }
+
+            if ($mode === 'hospital') {
+                $hospital = getHospitalByUserId($pdo, $userId);
+                if (!$hospital) {
+                    $hospRes = registerHospital($pdo, [
+                        'user_id'        => $userId,
+                        'name'           => $input['hospital_name'] ?? '',
+                        'license_number' => $input['license_number'] ?? null,
+                        'contact_person' => $input['contact_person'] ?? '',
+                        'phone'          => $input['hospital_phone'] ?? ($input['phone'] ?? ''),
+                        'email'          => $user['email'] ?? null,
+                        'city'           => $input['city'] ?? '',
+                        'address'        => $input['address'] ?? null,
+                        'is_verified'    => 0,
+                    ]);
+                    if (empty($hospRes['success'])) {
+                        throw new RuntimeException(implode(' ', $hospRes['errors'] ?? ['Could not save hospital details.']));
+                    }
+                    $hospitalId = (int)$hospRes['hospital_id'];
+                } else {
+                    $hospitalId = (int)$hospital['id'];
+                }
+
+                $patientId = (int)($input['patient_id'] ?? 0);
+                if ($patientId > 0) {
+                    $pat = getPatientById($pdo, $patientId);
+                    if (!$pat || (int)($pat['hospital_id'] ?? 0) !== $hospitalId) {
+                        throw new RuntimeException('Selected patient does not belong to your hospital.');
+                    }
+                    $reqBg = (string)($input['blood_group'] ?? $pat['blood_group']);
+                } else {
+                    $patInput = [
+                        'full_name'     => trim((string)($input['patient_name'] ?? '')),
+                        'blood_group'   => (string)($input['blood_group'] ?? ''),
+                        'phone'         => $input['patient_phone'] ?? null,
+                        'hospital_id'   => $hospitalId,
+                        'medical_notes' => $input['medical_notes'] ?? null,
+                    ];
+                    $patRes = registerPatient($pdo, $patInput);
+                    if (empty($patRes['success'])) {
+                        throw new RuntimeException(implode(' ', $patRes['errors'] ?? ['Please enter the patient name and blood group for this request.']));
+                    }
+                    $patientId = (int)$patRes['patient_id'];
+                    $reqBg     = (string)$patInput['blood_group'];
+                }
+
+                $reqRes = requestBlood($pdo, [
+                    'patient_id'           => $patientId,
+                    'hospital_id'          => $hospitalId,
+                    'blood_group'          => $reqBg,
+                    'units_requested'      => (int)($input['units_requested'] ?? 1),
+                    'urgency'              => (string)($input['urgency'] ?? 'routine'),
+                    'allow_compatible'     => !empty($input['allow_compatible']),
+                    'allow_partial'        => !empty($input['allow_partial']),
+                    'requested_by_user_id' => $userId,
+                    'notes'                => $input['notes'] ?? null,
+                ]);
+                if (empty($reqRes['success'])) {
+                    throw new RuntimeException(implode(' ', $reqRes['errors'] ?? ['Could not submit blood request.']));
+                }
+                return $reqRes;
+            }
+
+            throw new RuntimeException('Unsupported request mode.');
+        });
+    } catch (RuntimeException $e) {
         return ['success' => false, 'errors' => [$e->getMessage()]];
     }
 }

@@ -58,13 +58,11 @@ renderHeader('Sign In', 'login', null);
         </p>
     <?php endif; ?>
     <hr style="border: 0; border-top: 1px solid rgba(252, 165, 165, 0.55); margin: 1.1rem 0 0.9rem;">
-    <div style="font-size: 0.9rem; font-weight: 600; margin-bottom: 0.55rem; color: #7f1d1d;">
-        New Visitor? Register with Email &amp; OTP:
-    </div>
-    <div class="inline-form">
-        <a href="register.php?role=donor" class="btn btn-sm btn-secondary">Register as Donor</a>
-        <a href="register.php?role=patient" class="btn btn-sm btn-secondary">Register as Patient</a>
-        <a href="register.php?role=hospital" class="btn btn-sm btn-secondary">Register as Hospital</a>
+    <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap;">
+        <span style="font-size: 0.9rem; font-weight: 600; color: #7f1d1d;">
+            New Visitor? Create a User account:
+        </span>
+        <a href="register.php" class="btn btn-sm btn-secondary">Register as User (Email &amp; OTP)</a>
     </div>
 </div>
 

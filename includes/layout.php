@@ -7,8 +7,8 @@ function renderHeader(string $pageTitle, string $activeNav = '', ?array $user = 
 {
     if ($user && !isStaffOrAdmin($user)) {
         $navItems = [
-            'dashboard'   => ['label' => 'My Portal', 'href' => 'index.php'],
-            'blood_stock' => ['label' => 'Blood Stock', 'href' => 'blood_stock.php'],
+            'dashboard'   => ['label' => 'User Portal', 'href' => 'index.php'],
+            'blood_stock' => ['label' => 'Blood Availability', 'href' => 'blood_stock.php'],
         ];
     } else {
         $navItems = [
