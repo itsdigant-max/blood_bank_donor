@@ -308,9 +308,9 @@ body {
 .nav-link {
     color: rgba(255, 255, 255, 0.92);
     text-decoration: none;
-    padding: 0.52rem 0.56rem;
+    padding: 0.48rem 0.5rem;
     border-radius: 6px;
-    font-size: 0.9rem;
+    font-size: 0.87rem;
     font-weight: 500;
     white-space: nowrap;
 }
@@ -383,6 +383,10 @@ main.container > .page-head {
 
 .grid-4 {
     grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+}
+
+.grid-3 {
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
 }
 
 .grid-2 {
@@ -735,6 +739,77 @@ textarea:focus {
 
 .btn-secondary:hover {
     background: #e2e8f0;
+}
+
+.btn-danger {
+    background: #ffffff;
+    color: #b91c1c;
+    border-color: #fca5a5;
+}
+
+.btn-danger:hover {
+    background: #b91c1c;
+    color: #ffffff;
+    border-color: #b91c1c;
+}
+
+.record-tabs {
+    display: flex;
+    gap: 0.65rem;
+    flex-wrap: wrap;
+    margin-bottom: 1.15rem;
+}
+
+.record-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.6rem 1.1rem;
+    border-radius: 10px;
+    background: rgba(255, 240, 241, 0.9);
+    color: #7f1d1d;
+    border: 1px solid rgba(252, 165, 165, 0.75);
+    text-decoration: none;
+    font-weight: 600;
+    font-size: 0.92rem;
+    transition: background-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
+}
+
+.record-tab:hover {
+    background: #ffe4e6;
+    transform: translateY(-1px);
+}
+
+.record-tab.active {
+    background: #b91c1c;
+    color: #ffffff;
+    border-color: #991b1b;
+    box-shadow: 0 4px 12px rgba(50, 6, 8, 0.22);
+}
+
+.record-tab-count {
+    display: inline-block;
+    padding: 0.08rem 0.48rem;
+    border-radius: 999px;
+    font-size: 0.76rem;
+    background: rgba(127, 29, 29, 0.12);
+}
+
+.record-tab.active .record-tab-count {
+    background: rgba(255, 255, 255, 0.22);
+}
+
+.card-header-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+    margin-bottom: 0.85rem;
+}
+
+.card-header-row h2 {
+    margin: 0;
 }
 
 .btn-outline-light {

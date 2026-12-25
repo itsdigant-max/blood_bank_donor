@@ -14,7 +14,8 @@ function renderHeader(string $pageTitle, string $activeNav = '', ?array $user = 
         'hospitals'      => ['label' => 'Hospitals', 'href' => 'hospitals.php'],
         'blood_requests' => ['label' => 'Blood Requests', 'href' => 'blood_requests.php'],
     ];
-    if ($user && ($user['role'] ?? '') === 'admin') {
+    if (isAdminUser($user)) {
+        $navItems['manage_records'] = ['label' => 'Manage Records', 'href' => 'manage_records.php'];
         $navItems['users'] = ['label' => 'Users & Admin', 'href' => 'users.php'];
     }
     $navItems['setup'] = ['label' => 'Setup', 'href' => 'setup.php'];

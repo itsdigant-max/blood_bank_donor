@@ -2,11 +2,13 @@
 require_once __DIR__ . '/includes/bootstrap.php';
 require_once __DIR__ . '/includes/layout.php';
 
-$pdo  = ensureDatabaseReady();
-$user = requireAuth($pdo);
+$pdo     = ensureDatabaseReady();
+$user    = requireAuth($pdo);
+$isAdmin = isAdminUser($user);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     requireValidCsrf('donors.php');
+    requireAdminMutation($user, 'donors.php');
     $action = (string)($_POST['action'] ?? '');
 
     if ($action === 'register') {
@@ -22,6 +24,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     } elseif ($action === 'clear_defer') {
         $res = setDonorDeferral($pdo, (int)($_POST['donor_id'] ?? 0), false);
         setFlash($res['success'] ? 'success' : 'error', $res['success'] ? 'Donor deferral cleared.' : implode(' ', $res['errors']));
+    } elseif ($action === 'delete') {
+        $donorId = (int)($_POST['donor_id'] ?? 0);
+        $res     = deleteDonor($pdo, $donorId);
+        setFlash(
+            !empty($res['success']) ? 'success' : 'error',
+            !empty($res['success'])
+                ? 'Deleted donor "' . $res['full_name'] . '" (#' . $donorId . ').'
+                : implode(' ', $res['errors'] ?? ['Could not delete donor.'])
+        );
     }
     redirectTo('donors.php');
 }
@@ -37,6 +48,11 @@ $donors = listDonors($pdo, $filters);
 renderHeader('Donors & Eligibility Screening', 'donors', $user);
 ?>
 
+<?php if (!$isAdmin): ?>
+<div class="alert alert-info">
+    Read-only directory view: only administrators can add, edit, defer, or delete donor records.
+</div>
+<?php else: ?>
 <div class="card">
     <h2>Register New Donor</h2>
     <form method="post" action="donors.php" class="form-grid">
@@ -95,9 +111,15 @@ renderHeader('Donors & Eligibility Screening', 'donors', $user);
         </div>
     </form>
 </div>
+<?php endif; ?>
 
 <div class="card">
-    <h2>Donor Directory (<?= count($donors) ?>)</h2>
+    <div class="card-header-row">
+        <h2>Donor Directory (<?= count($donors) ?>)</h2>
+        <?php if ($isAdmin): ?>
+            <a href="manage_records.php?tab=donors" class="btn btn-sm btn-secondary">Manage Records &rarr;</a>
+        <?php endif; ?>
+    </div>
     <form method="get" action="donors.php" class="form-grid" style="margin-bottom: 1rem;">
         <div class="form-group">
             <label for="f_bg">Blood Group</label>
@@ -178,21 +200,33 @@ renderHeader('Donors & Eligibility Screening', 'donors', $user);
                             <?php if ($elig['eligible']): ?>
                                 <a href="donations.php?donor_id=<?= e($d['id']) ?>" class="btn btn-sm btn-primary">Donate</a>
                             <?php endif; ?>
-                            <?php if ((int)$d['is_deferred']): ?>
-                                <form method="post" action="donors.php" class="inline-form">
+                            <?php if ($isAdmin): ?>
+                                <a href="manage_records.php?tab=donors&amp;edit=<?= e($d['id']) ?>" class="btn btn-sm btn-secondary">Edit</a>
+                                <?php if ((int)$d['is_deferred']): ?>
+                                    <form method="post" action="donors.php" class="inline-form">
+                                        <?= csrfField() ?>
+                                        <input type="hidden" name="action" value="clear_defer">
+                                        <input type="hidden" name="donor_id" value="<?= e($d['id']) ?>">
+                                        <button type="submit" class="btn btn-sm btn-secondary">Clear Deferral</button>
+                                    </form>
+                                <?php else: ?>
+                                    <form method="post" action="donors.php" class="inline-form">
+                                        <?= csrfField() ?>
+                                        <input type="hidden" name="action" value="defer">
+                                        <input type="hidden" name="donor_id" value="<?= e($d['id']) ?>">
+                                        <input type="text" name="reason" placeholder="Defer reason" required style="width:110px;">
+                                        <button type="submit" class="btn btn-sm btn-secondary">Defer</button>
+                                    </form>
+                                <?php endif; ?>
+                                <form method="post" action="donors.php" class="inline-form"
+                                      onsubmit="return confirm('Delete donor <?= e($d['full_name']) ?>? Linked donations and stock units for this donor will also be removed.');">
                                     <?= csrfField() ?>
-                                    <input type="hidden" name="action" value="clear_defer">
+                                    <input type="hidden" name="action" value="delete">
                                     <input type="hidden" name="donor_id" value="<?= e($d['id']) ?>">
-                                    <button type="submit" class="btn btn-sm btn-secondary">Clear Deferral</button>
+                                    <button type="submit" class="btn btn-sm btn-danger">Delete</button>
                                 </form>
-                            <?php else: ?>
-                                <form method="post" action="donors.php" class="inline-form">
-                                    <?= csrfField() ?>
-                                    <input type="hidden" name="action" value="defer">
-                                    <input type="hidden" name="donor_id" value="<?= e($d['id']) ?>">
-                                    <input type="text" name="reason" placeholder="Defer reason" required style="width:110px;">
-                                    <button type="submit" class="btn btn-sm btn-secondary">Defer</button>
-                                </form>
+                            <?php elseif (!$elig['eligible']): ?>
+                                <span class="muted">Admin only</span>
                             <?php endif; ?>
                         </div>
                     </td>

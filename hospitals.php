@@ -2,11 +2,13 @@
 require_once __DIR__ . '/includes/bootstrap.php';
 require_once __DIR__ . '/includes/layout.php';
 
-$pdo  = ensureDatabaseReady();
-$user = requireAuth($pdo);
+$pdo     = ensureDatabaseReady();
+$user    = requireAuth($pdo);
+$isAdmin = isAdminUser($user);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     requireValidCsrf('hospitals.php');
+    requireAdminMutation($user, 'hospitals.php');
     $action = (string)($_POST['action'] ?? '');
 
     if ($action === 'register') {
@@ -21,6 +23,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $newState   = (bool)(int)($_POST['new_state'] ?? 0);
         verifyHospital($pdo, $hospitalId, $newState);
         setFlash('success', 'Hospital verification status updated.');
+    } elseif ($action === 'delete') {
+        $hospitalId = (int)($_POST['hospital_id'] ?? 0);
+        $res        = deleteHospital($pdo, $hospitalId);
+        setFlash(
+            !empty($res['success']) ? 'success' : 'error',
+            !empty($res['success'])
+                ? 'Deleted hospital ' . $res['hospital_code'] . ' (' . $res['name'] . ').'
+                : implode(' ', $res['errors'] ?? ['Could not delete hospital.'])
+        );
     }
     redirectTo('hospitals.php');
 }
@@ -30,6 +41,11 @@ $hospitals = listHospitals($pdo);
 renderHeader('Partner Hospitals', 'hospitals', $user);
 ?>
 
+<?php if (!$isAdmin): ?>
+<div class="alert alert-info">
+    Read-only directory view: only administrators can add, edit, verify, or delete hospital records.
+</div>
+<?php else: ?>
 <div class="card">
     <h2>Register Hospital</h2>
     <form method="post" action="hospitals.php" class="form-grid">
@@ -68,9 +84,15 @@ renderHeader('Partner Hospitals', 'hospitals', $user);
         </div>
     </form>
 </div>
+<?php endif; ?>
 
 <div class="card">
-    <h2>Hospital Directory (<?= count($hospitals) ?>)</h2>
+    <div class="card-header-row">
+        <h2>Hospital Directory (<?= count($hospitals) ?>)</h2>
+        <?php if ($isAdmin): ?>
+            <a href="manage_records.php?tab=hospitals" class="btn btn-sm btn-secondary">Manage Records &rarr;</a>
+        <?php endif; ?>
+    </div>
     <div class="table-wrap">
         <table>
             <thead>
@@ -108,15 +130,29 @@ renderHeader('Partner Hospitals', 'hospitals', $user);
                         <?php endif; ?>
                     </td>
                     <td>
-                        <form method="post" action="hospitals.php" class="inline-form">
-                            <?= csrfField() ?>
-                            <input type="hidden" name="action" value="toggle_verify">
-                            <input type="hidden" name="hospital_id" value="<?= e($h['id']) ?>">
-                            <input type="hidden" name="new_state" value="<?= (int)$h['is_verified'] ? '0' : '1' ?>">
-                            <button type="submit" class="btn btn-sm btn-secondary">
-                                <?= (int)$h['is_verified'] ? 'Unverify' : 'Verify' ?>
-                            </button>
-                        </form>
+                        <?php if ($isAdmin): ?>
+                            <div class="inline-form">
+                                <a href="manage_records.php?tab=hospitals&amp;edit=<?= e($h['id']) ?>" class="btn btn-sm btn-secondary">Edit</a>
+                                <form method="post" action="hospitals.php" class="inline-form">
+                                    <?= csrfField() ?>
+                                    <input type="hidden" name="action" value="toggle_verify">
+                                    <input type="hidden" name="hospital_id" value="<?= e($h['id']) ?>">
+                                    <input type="hidden" name="new_state" value="<?= (int)$h['is_verified'] ? '0' : '1' ?>">
+                                    <button type="submit" class="btn btn-sm btn-secondary">
+                                        <?= (int)$h['is_verified'] ? 'Unverify' : 'Verify' ?>
+                                    </button>
+                                </form>
+                                <form method="post" action="hospitals.php" class="inline-form"
+                                      onsubmit="return confirm('Delete hospital <?= e($h['name']) ?> (<?= e($h['hospital_code']) ?>)? Patients will be unlinked and hospital blood requests will be removed.');">
+                                    <?= csrfField() ?>
+                                    <input type="hidden" name="action" value="delete">
+                                    <input type="hidden" name="hospital_id" value="<?= e($h['id']) ?>">
+                                    <button type="submit" class="btn btn-sm btn-danger">Delete</button>
+                                </form>
+                            </div>
+                        <?php else: ?>
+                            <span class="muted">Admin only</span>
+                        <?php endif; ?>
                     </td>
                 </tr>
             <?php endforeach; ?>

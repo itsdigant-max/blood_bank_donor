@@ -2,16 +2,31 @@
 require_once __DIR__ . '/includes/bootstrap.php';
 require_once __DIR__ . '/includes/layout.php';
 
-$pdo  = ensureDatabaseReady();
-$user = requireAuth($pdo);
+$pdo     = ensureDatabaseReady();
+$user    = requireAuth($pdo);
+$isAdmin = isAdminUser($user);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     requireValidCsrf('patients.php');
-    $res = registerPatient($pdo, $_POST);
-    if (!empty($res['success'])) {
-        setFlash('success', 'Registered patient ' . $res['patient_code'] . '.');
+    requireAdminMutation($user, 'patients.php');
+    $action = (string)($_POST['action'] ?? 'register');
+
+    if ($action === 'delete') {
+        $patientId = (int)($_POST['patient_id'] ?? 0);
+        $res       = deletePatient($pdo, $patientId);
+        setFlash(
+            !empty($res['success']) ? 'success' : 'error',
+            !empty($res['success'])
+                ? 'Deleted patient ' . $res['patient_code'] . ' (' . $res['full_name'] . ').'
+                : implode(' ', $res['errors'] ?? ['Could not delete patient.'])
+        );
     } else {
-        setFlash('error', implode(' ', $res['errors'] ?? ['Could not register patient.']));
+        $res = registerPatient($pdo, $_POST);
+        if (!empty($res['success'])) {
+            setFlash('success', 'Registered patient ' . $res['patient_code'] . '.');
+        } else {
+            setFlash('error', implode(' ', $res['errors'] ?? ['Could not register patient.']));
+        }
     }
     redirectTo('patients.php');
 }
@@ -26,10 +41,16 @@ $hospitals = listHospitals($pdo);
 renderHeader('Patients Registry', 'patients', $user);
 ?>
 
+<?php if (!$isAdmin): ?>
+<div class="alert alert-info">
+    Read-only directory view: only administrators can add, edit, or delete patient records.
+</div>
+<?php else: ?>
 <div class="card">
     <h2>Register Recipient Patient</h2>
     <form method="post" action="patients.php" class="form-grid">
         <?= csrfField() ?>
+        <input type="hidden" name="action" value="register">
         <div class="form-group">
             <label for="full_name">Full Name</label>
             <input type="text" id="full_name" name="full_name" required>
@@ -77,9 +98,15 @@ renderHeader('Patients Registry', 'patients', $user);
         </div>
     </form>
 </div>
+<?php endif; ?>
 
 <div class="card">
-    <h2>Patients (<?= count($patients) ?>)</h2>
+    <div class="card-header-row">
+        <h2>Patients (<?= count($patients) ?>)</h2>
+        <?php if ($isAdmin): ?>
+            <a href="manage_records.php?tab=patients" class="btn btn-sm btn-secondary">Manage Records &rarr;</a>
+        <?php endif; ?>
+    </div>
     <form method="get" action="patients.php" class="form-grid" style="margin-bottom: 1rem;">
         <div class="form-group">
             <label for="f_bg">Blood Group</label>
@@ -137,8 +164,20 @@ renderHeader('Patients Registry', 'patients', $user);
                     <td><?= e($p['hospital_name'] ?? '-') ?></td>
                     <td><?= e($p['medical_notes'] ?? '-') ?></td>
                     <td>
-                        <a href="blood_requests.php?patient_id=<?= e($p['id']) ?>&amp;hospital_id=<?= e($p['hospital_id'] ?? '') ?>&amp;blood_group=<?= urlencode((string)$p['blood_group']) ?>"
-                           class="btn btn-sm btn-secondary">Request Blood</a>
+                        <div class="inline-form">
+                            <a href="blood_requests.php?patient_id=<?= e($p['id']) ?>&amp;hospital_id=<?= e($p['hospital_id'] ?? '') ?>&amp;blood_group=<?= urlencode((string)$p['blood_group']) ?>"
+                               class="btn btn-sm btn-secondary">Request Blood</a>
+                            <?php if ($isAdmin): ?>
+                                <a href="manage_records.php?tab=patients&amp;edit=<?= e($p['id']) ?>" class="btn btn-sm btn-secondary">Edit</a>
+                                <form method="post" action="patients.php" class="inline-form"
+                                      onsubmit="return confirm('Delete patient <?= e($p['full_name']) ?> (<?= e($p['patient_code']) ?>)? Any linked blood requests for this patient will also be removed.');">
+                                    <?= csrfField() ?>
+                                    <input type="hidden" name="action" value="delete">
+                                    <input type="hidden" name="patient_id" value="<?= e($p['id']) ?>">
+                                    <button type="submit" class="btn btn-sm btn-danger">Delete</button>
+                                </form>
+                            <?php endif; ?>
+                        </div>
                     </td>
                 </tr>
             <?php endforeach; ?>

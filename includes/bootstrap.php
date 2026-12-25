@@ -144,6 +144,19 @@ function requireAuth(PDO $pdo, array $allowedRoles = []): array
     return $fresh;
 }
 
+function isAdminUser(?array $user): bool
+{
+    return $user !== null && ($user['role'] ?? '') === 'admin';
+}
+
+function requireAdminMutation(?array $user, string $redirectTarget): void
+{
+    if (!isAdminUser($user)) {
+        setFlash('error', 'Only administrators can add, edit, or delete donor, patient, and hospital records.');
+        redirectTo($redirectTarget);
+    }
+}
+
 function requireValidCsrf(string $redirectTarget): void
 {
     if (!verifyCsrfToken()) {

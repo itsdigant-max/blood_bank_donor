@@ -561,11 +561,10 @@ function createAdmin(PDO $pdo, array $d): array
     });
 }
 
-// ---------- 4. Register a donor (validates basic eligibility) ----------
-function registerDonor(PDO $pdo, array $d): array
+// ---------- 4. Donors CRUD & screening ----------
+function validateDonorInput(array $d): array
 {
-    $errors = [];
-
+    $errors   = [];
     $required = ['full_name', 'email', 'phone', 'date_of_birth', 'gender', 'blood_group', 'weight_kg', 'city'];
     foreach ($required as $f) {
         if (trim((string)($d[$f] ?? '')) === '') {
@@ -573,7 +572,7 @@ function registerDonor(PDO $pdo, array $d): array
         }
     }
     if ($errors) {
-        return ['success' => false, 'errors' => $errors];
+        return ['errors' => $errors];
     }
 
     $email      = strtolower(trim((string)$d['email']));
@@ -614,17 +613,40 @@ function registerDonor(PDO $pdo, array $d): array
     }
 
     if ($errors) {
-        return ['success' => false, 'errors' => $errors];
+        return ['errors' => $errors];
     }
 
+    return [
+        'errors' => [],
+        'data'   => [
+            'full_name'     => trim((string)$d['full_name']),
+            'email'         => $email,
+            'phone'         => trim((string)$d['phone']),
+            'date_of_birth' => $dob->format('Y-m-d'),
+            'gender'        => $gender,
+            'blood_group'   => $bloodGroup,
+            'weight_kg'     => $weightKg,
+            'hemoglobin'    => $hemoglobin,
+            'city'          => trim((string)$d['city']),
+            'address'       => isset($d['address']) && trim((string)$d['address']) !== '' ? trim((string)$d['address']) : null,
+            'user_id'       => isset($d['user_id']) && $d['user_id'] !== '' ? (int)$d['user_id'] : null,
+        ],
+    ];
+}
+
+function registerDonor(PDO $pdo, array $d): array
+{
+    $validated = validateDonorInput($d);
+    if ($validated['errors']) {
+        return ['success' => false, 'errors' => $validated['errors']];
+    }
+    $data = $validated['data'];
+
     $check = $pdo->prepare('SELECT id FROM donors WHERE email = ?');
-    $check->execute([$email]);
+    $check->execute([$data['email']]);
     if ($check->fetch()) {
         return ['success' => false, 'errors' => ['A donor with this email already exists.']];
     }
-
-    $userId = isset($d['user_id']) && $d['user_id'] !== '' ? (int)$d['user_id'] : null;
-    $address = isset($d['address']) && trim((string)$d['address']) !== '' ? trim((string)$d['address']) : null;
 
     $stmt = $pdo->prepare("
         INSERT INTO donors
@@ -632,24 +654,93 @@ function registerDonor(PDO $pdo, array $d): array
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ");
     $stmt->execute([
-        $userId,
-        trim((string)$d['full_name']),
-        $email,
-        trim((string)$d['phone']),
-        $dob->format('Y-m-d'),
-        $gender,
-        $bloodGroup,
-        $weightKg,
-        $hemoglobin,
-        trim((string)$d['city']),
-        $address,
+        $data['user_id'],
+        $data['full_name'],
+        $data['email'],
+        $data['phone'],
+        $data['date_of_birth'],
+        $data['gender'],
+        $data['blood_group'],
+        $data['weight_kg'],
+        $data['hemoglobin'],
+        $data['city'],
+        $data['address'],
     ]);
 
     return ['success' => true, 'donor_id' => (int)$pdo->lastInsertId()];
 }
 
+function getDonorById(PDO $pdo, int $donorId): ?array
+{
+    if ($donorId <= 0) {
+        return null;
+    }
+    $stmt = $pdo->prepare('SELECT * FROM donors WHERE id = ?');
+    $stmt->execute([$donorId]);
+    $row = $stmt->fetch();
+    return $row ?: null;
+}
+
+function updateDonor(PDO $pdo, int $donorId, array $d): array
+{
+    $existing = getDonorById($pdo, $donorId);
+    if (!$existing) {
+        return ['success' => false, 'errors' => ['Donor not found.']];
+    }
+
+    $validated = validateDonorInput($d);
+    if ($validated['errors']) {
+        return ['success' => false, 'errors' => $validated['errors']];
+    }
+    $data = $validated['data'];
+
+    $check = $pdo->prepare('SELECT id FROM donors WHERE email = ? AND id <> ?');
+    $check->execute([$data['email'], $donorId]);
+    if ($check->fetch()) {
+        return ['success' => false, 'errors' => ['Another donor with this email already exists.']];
+    }
+
+    $isActive = array_key_exists('is_active', $d) ? ((int)(bool)$d['is_active']) : (int)$existing['is_active'];
+
+    $pdo->prepare("
+        UPDATE donors
+        SET full_name = ?, email = ?, phone = ?, date_of_birth = ?, gender = ?,
+            blood_group = ?, weight_kg = ?, hemoglobin = ?, city = ?, address = ?, is_active = ?
+        WHERE id = ?
+    ")->execute([
+        $data['full_name'],
+        $data['email'],
+        $data['phone'],
+        $data['date_of_birth'],
+        $data['gender'],
+        $data['blood_group'],
+        $data['weight_kg'],
+        $data['hemoglobin'],
+        $data['city'],
+        $data['address'],
+        $isActive,
+        $donorId,
+    ]);
+
+    return ['success' => true, 'donor_id' => $donorId];
+}
+
+function deleteDonor(PDO $pdo, int $donorId): array
+{
+    $existing = getDonorById($pdo, $donorId);
+    if (!$existing) {
+        return ['success' => false, 'errors' => ['Donor not found.']];
+    }
+
+    return runInTransaction($pdo, function () use ($pdo, $donorId, $existing): array {
+        $stmt = $pdo->prepare('DELETE FROM donors WHERE id = ?');
+        $stmt->execute([$donorId]);
+        return ['success' => true, 'deleted_id' => $donorId, 'full_name' => $existing['full_name']];
+    });
+}
+
 // ---------- 5. Hospitals & Patients ----------
-function registerHospital(PDO $pdo, array $d): array
+function validateHospitalInput(array $d): array
 {
     $errors = [];
     foreach (['name', 'contact_person', 'phone', 'city'] as $f) {
@@ -662,34 +753,57 @@ function registerHospital(PDO $pdo, array $d): array
         $errors[] = 'Invalid email address.';
     }
     if ($errors) {
-        return ['success' => false, 'errors' => $errors];
+        return ['errors' => $errors];
     }
 
-    $license = isset($d['license_number']) && trim((string)$d['license_number']) !== '' ? trim((string)$d['license_number']) : null;
-    if ($license !== null) {
+    return [
+        'errors' => [],
+        'data'   => [
+            'user_id'        => isset($d['user_id']) && $d['user_id'] !== '' ? (int)$d['user_id'] : null,
+            'name'           => trim((string)$d['name']),
+            'license_number' => isset($d['license_number']) && trim((string)$d['license_number']) !== '' ? trim((string)$d['license_number']) : null,
+            'contact_person' => trim((string)$d['contact_person']),
+            'phone'          => trim((string)$d['phone']),
+            'email'          => $email,
+            'address'        => isset($d['address']) && trim((string)$d['address']) !== '' ? trim((string)$d['address']) : null,
+            'city'           => trim((string)$d['city']),
+            'is_verified'    => isset($d['is_verified']) ? ((int)(bool)$d['is_verified']) : 1,
+        ],
+    ];
+}
+
+function registerHospital(PDO $pdo, array $d): array
+{
+    $validated = validateHospitalInput($d);
+    if ($validated['errors']) {
+        return ['success' => false, 'errors' => $validated['errors']];
+    }
+    $data = $validated['data'];
+
+    if ($data['license_number'] !== null) {
         $dup = $pdo->prepare('SELECT id FROM hospitals WHERE license_number = ?');
-        $dup->execute([$license]);
+        $dup->execute([$data['license_number']]);
         if ($dup->fetch()) {
             return ['success' => false, 'errors' => ['A hospital with this license_number already exists.']];
         }
     }
 
-    return runInTransaction($pdo, function () use ($pdo, $d, $email, $license): array {
+    return runInTransaction($pdo, function () use ($pdo, $data): array {
         $pdo->prepare("
             INSERT INTO hospitals
                 (hospital_code, user_id, name, license_number, contact_person, phone, email, address, city, is_verified)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ")->execute([
             generateTempCode(),
-            isset($d['user_id']) && $d['user_id'] !== '' ? (int)$d['user_id'] : null,
-            trim((string)$d['name']),
-            $license,
-            trim((string)$d['contact_person']),
-            trim((string)$d['phone']),
-            $email,
-            isset($d['address']) && trim((string)$d['address']) !== '' ? trim((string)$d['address']) : null,
-            trim((string)$d['city']),
-            isset($d['is_verified']) ? ((int)(bool)$d['is_verified']) : 1,
+            $data['user_id'],
+            $data['name'],
+            $data['license_number'],
+            $data['contact_person'],
+            $data['phone'],
+            $data['email'],
+            $data['address'],
+            $data['city'],
+            $data['is_verified'],
         ]);
         $hospitalId = (int)$pdo->lastInsertId();
         $hospitalCode = sprintf('HSP-%04d', $hospitalId);
@@ -699,7 +813,75 @@ function registerHospital(PDO $pdo, array $d): array
     });
 }
 
-function registerPatient(PDO $pdo, array $d): array
+function getHospitalById(PDO $pdo, int $hospitalId): ?array
+{
+    if ($hospitalId <= 0) {
+        return null;
+    }
+    $stmt = $pdo->prepare('SELECT * FROM hospitals WHERE id = ?');
+    $stmt->execute([$hospitalId]);
+    $row = $stmt->fetch();
+    return $row ?: null;
+}
+
+function updateHospital(PDO $pdo, int $hospitalId, array $d): array
+{
+    $existing = getHospitalById($pdo, $hospitalId);
+    if (!$existing) {
+        return ['success' => false, 'errors' => ['Hospital not found.']];
+    }
+
+    $validated = validateHospitalInput($d);
+    if ($validated['errors']) {
+        return ['success' => false, 'errors' => $validated['errors']];
+    }
+    $data = $validated['data'];
+
+    if ($data['license_number'] !== null) {
+        $dup = $pdo->prepare('SELECT id FROM hospitals WHERE license_number = ? AND id <> ?');
+        $dup->execute([$data['license_number'], $hospitalId]);
+        if ($dup->fetch()) {
+            return ['success' => false, 'errors' => ['Another hospital with this license_number already exists.']];
+        }
+    }
+
+    $isVerified = array_key_exists('is_verified', $d) ? ((int)(bool)$d['is_verified']) : (int)$existing['is_verified'];
+
+    $pdo->prepare("
+        UPDATE hospitals
+        SET name = ?, license_number = ?, contact_person = ?, phone = ?,
+            email = ?, address = ?, city = ?, is_verified = ?
+        WHERE id = ?
+    ")->execute([
+        $data['name'],
+        $data['license_number'],
+        $data['contact_person'],
+        $data['phone'],
+        $data['email'],
+        $data['address'],
+        $data['city'],
+        $isVerified,
+        $hospitalId,
+    ]);
+
+    return ['success' => true, 'hospital_id' => $hospitalId, 'hospital_code' => $existing['hospital_code']];
+}
+
+function deleteHospital(PDO $pdo, int $hospitalId): array
+{
+    $existing = getHospitalById($pdo, $hospitalId);
+    if (!$existing) {
+        return ['success' => false, 'errors' => ['Hospital not found.']];
+    }
+
+    return runInTransaction($pdo, function () use ($pdo, $hospitalId, $existing): array {
+        $stmt = $pdo->prepare('DELETE FROM hospitals WHERE id = ?');
+        $stmt->execute([$hospitalId]);
+        return ['success' => true, 'deleted_id' => $hospitalId, 'hospital_code' => $existing['hospital_code'], 'name' => $existing['name']];
+    });
+}
+
+function validatePatientInput(PDO $pdo, array $d): array
 {
     $errors = [];
     if (trim((string)($d['full_name'] ?? '')) === '') {
@@ -728,30 +910,118 @@ function registerPatient(PDO $pdo, array $d): array
         }
     }
 
-    if ($errors) {
-        return ['success' => false, 'errors' => $errors];
+    $hospitalId = isset($d['hospital_id']) && trim((string)$d['hospital_id']) !== '' ? (int)$d['hospital_id'] : null;
+    if ($hospitalId !== null) {
+        $hCheck = $pdo->prepare('SELECT id FROM hospitals WHERE id = ?');
+        $hCheck->execute([$hospitalId]);
+        if (!$hCheck->fetch()) {
+            $errors[] = 'Selected hospital was not found.';
+        }
     }
 
-    return runInTransaction($pdo, function () use ($pdo, $d, $bloodGroup, $dobFormatted, $gender): array {
+    if ($errors) {
+        return ['errors' => $errors];
+    }
+
+    return [
+        'errors' => [],
+        'data'   => [
+            'full_name'     => trim((string)$d['full_name']),
+            'blood_group'   => $bloodGroup,
+            'date_of_birth' => $dobFormatted,
+            'gender'        => $gender,
+            'phone'         => isset($d['phone']) && trim((string)$d['phone']) !== '' ? trim((string)$d['phone']) : null,
+            'hospital_id'   => $hospitalId,
+            'medical_notes' => isset($d['medical_notes']) && trim((string)$d['medical_notes']) !== '' ? trim((string)$d['medical_notes']) : null,
+        ],
+    ];
+}
+
+function registerPatient(PDO $pdo, array $d): array
+{
+    $validated = validatePatientInput($pdo, $d);
+    if ($validated['errors']) {
+        return ['success' => false, 'errors' => $validated['errors']];
+    }
+    $data = $validated['data'];
+
+    return runInTransaction($pdo, function () use ($pdo, $data): array {
         $pdo->prepare("
             INSERT INTO patients
                 (patient_code, full_name, blood_group, date_of_birth, gender, phone, hospital_id, medical_notes)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ")->execute([
             generateTempCode(),
-            trim((string)$d['full_name']),
-            $bloodGroup,
-            $dobFormatted,
-            $gender,
-            isset($d['phone']) && trim((string)$d['phone']) !== '' ? trim((string)$d['phone']) : null,
-            isset($d['hospital_id']) && $d['hospital_id'] !== '' ? (int)$d['hospital_id'] : null,
-            isset($d['medical_notes']) && trim((string)$d['medical_notes']) !== '' ? trim((string)$d['medical_notes']) : null,
+            $data['full_name'],
+            $data['blood_group'],
+            $data['date_of_birth'],
+            $data['gender'],
+            $data['phone'],
+            $data['hospital_id'],
+            $data['medical_notes'],
         ]);
         $patientId = (int)$pdo->lastInsertId();
         $patientCode = sprintf('PAT-%04d', $patientId);
         $pdo->prepare('UPDATE patients SET patient_code = ? WHERE id = ?')->execute([$patientCode, $patientId]);
 
         return ['success' => true, 'patient_id' => $patientId, 'patient_code' => $patientCode];
+    });
+}
+
+function getPatientById(PDO $pdo, int $patientId): ?array
+{
+    if ($patientId <= 0) {
+        return null;
+    }
+    $stmt = $pdo->prepare('SELECT * FROM patients WHERE id = ?');
+    $stmt->execute([$patientId]);
+    $row = $stmt->fetch();
+    return $row ?: null;
+}
+
+function updatePatient(PDO $pdo, int $patientId, array $d): array
+{
+    $existing = getPatientById($pdo, $patientId);
+    if (!$existing) {
+        return ['success' => false, 'errors' => ['Patient not found.']];
+    }
+
+    $validated = validatePatientInput($pdo, $d);
+    if ($validated['errors']) {
+        return ['success' => false, 'errors' => $validated['errors']];
+    }
+    $data = $validated['data'];
+
+    $pdo->prepare("
+        UPDATE patients
+        SET full_name = ?, blood_group = ?, date_of_birth = ?, gender = ?,
+            phone = ?, hospital_id = ?, medical_notes = ?
+        WHERE id = ?
+    ")->execute([
+        $data['full_name'],
+        $data['blood_group'],
+        $data['date_of_birth'],
+        $data['gender'],
+        $data['phone'],
+        $data['hospital_id'],
+        $data['medical_notes'],
+        $patientId,
+    ]);
+
+    return ['success' => true, 'patient_id' => $patientId, 'patient_code' => $existing['patient_code']];
+}
+
+function deletePatient(PDO $pdo, int $patientId): array
+{
+    $existing = getPatientById($pdo, $patientId);
+    if (!$existing) {
+        return ['success' => false, 'errors' => ['Patient not found.']];
+    }
+
+    return runInTransaction($pdo, function () use ($pdo, $patientId, $existing): array {
+        $stmt = $pdo->prepare('DELETE FROM patients WHERE id = ?');
+        $stmt->execute([$patientId]);
+        return ['success' => true, 'deleted_id' => $patientId, 'patient_code' => $existing['patient_code'], 'full_name' => $existing['full_name']];
     });
 }
 
@@ -1191,6 +1461,11 @@ function listHospitals(PDO $pdo, array $filters = []): array
         $clauses[] = 'city LIKE ?';
         $params[]  = '%' . trim((string)$filters['city']) . '%';
     }
+    if (!empty($filters['search'])) {
+        $term      = '%' . trim((string)$filters['search']) . '%';
+        $clauses[] = '(name LIKE ? OR hospital_code LIKE ? OR contact_person LIKE ? OR email LIKE ? OR city LIKE ? OR license_number LIKE ?)';
+        array_push($params, $term, $term, $term, $term, $term, $term);
+    }
     if (!empty($filters['verified_only'])) {
         $clauses[] = 'is_verified = 1';
     }
@@ -1221,6 +1496,11 @@ function listPatients(PDO $pdo, array $filters = []): array
     if (!empty($filters['hospital_id'])) {
         $clauses[] = 'p.hospital_id = ?';
         $params[]  = (int)$filters['hospital_id'];
+    }
+    if (!empty($filters['search'])) {
+        $term      = '%' . trim((string)$filters['search']) . '%';
+        $clauses[] = '(p.full_name LIKE ? OR p.patient_code LIKE ? OR p.phone LIKE ? OR h.name LIKE ? OR p.medical_notes LIKE ?)';
+        array_push($params, $term, $term, $term, $term, $term);
     }
     $where = $clauses ? 'WHERE ' . implode(' AND ', $clauses) : '';
     $stmt  = $pdo->prepare("
