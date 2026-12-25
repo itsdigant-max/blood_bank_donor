@@ -24,7 +24,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     redirectTo('login.php');
 }
 
-$userCount = (int)$pdo->query('SELECT COUNT(*) FROM users')->fetchColumn();
+$userCount    = (int)$pdo->query('SELECT COUNT(*) FROM users')->fetchColumn();
+$prefillUser  = trim((string)($_GET['username'] ?? ''));
+$resetEnabled = getAdminResetKey() !== '';
 
 renderHeader('Sign In', 'login', null);
 ?>
@@ -39,8 +41,8 @@ renderHeader('Sign In', 'login', null);
     <form method="post" action="login.php" class="form-grid">
         <?= csrfField() ?>
         <div class="form-group full">
-            <label for="username">Username</label>
-            <input type="text" id="username" name="username" required autofocus>
+            <label for="username">Username or Email</label>
+            <input type="text" id="username" name="username" value="<?= e($prefillUser) ?>" required autofocus>
         </div>
         <div class="form-group full">
             <label for="password">Password</label>
@@ -50,6 +52,11 @@ renderHeader('Sign In', 'login', null);
             <button type="submit" class="btn btn-primary">Sign In</button>
         </div>
     </form>
+    <?php if ($resetEnabled): ?>
+        <p style="margin-top: 1rem; margin-bottom: 0;">
+            <a href="reset_password.php">Forgot password? Reset Admin Password</a>
+        </p>
+    <?php endif; ?>
 </div>
 
 <?php renderFooter(); ?>

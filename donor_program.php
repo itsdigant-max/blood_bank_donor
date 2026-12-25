@@ -493,8 +493,8 @@ function authenticateUser(PDO $pdo, string $username, string $password): array
     if ($normalized === '' || $password === '') {
         return ['authenticated' => false, 'error' => 'Invalid username or password.'];
     }
-    $stmt = $pdo->prepare('SELECT id, user_code, username, email, password_hash, role, is_active FROM users WHERE username = ?');
-    $stmt->execute([$normalized]);
+    $stmt = $pdo->prepare('SELECT id, user_code, username, email, password_hash, role, is_active FROM users WHERE username = ? OR email = ? LIMIT 1');
+    $stmt->execute([$normalized, $normalized]);
     $user = $stmt->fetch();
 
     if (!$user || !password_verify($password, (string)$user['password_hash'])) {
@@ -1344,6 +1344,65 @@ function setUserActive(PDO $pdo, int $userId, bool $isActive): array
 {
     $pdo->prepare('UPDATE users SET is_active = ? WHERE id = ?')->execute([$isActive ? 1 : 0, $userId]);
     return ['success' => true];
+}
+
+function updateUserPassword(PDO $pdo, int $userId, string $newPassword, bool $activate = false): array
+{
+    if ($userId <= 0) {
+        return ['success' => false, 'errors' => ['Valid user is required.']];
+    }
+    if (strlen($newPassword) < 6 || trim($newPassword) === '') {
+        return ['success' => false, 'errors' => ['Password must be at least 6 characters.']];
+    }
+
+    $stmt = $pdo->prepare('SELECT id, username FROM users WHERE id = ?');
+    $stmt->execute([$userId]);
+    $row = $stmt->fetch();
+    if (!$row) {
+        return ['success' => false, 'errors' => ['User account not found.']];
+    }
+
+    $hash = password_hash($newPassword, PASSWORD_DEFAULT);
+    if ($activate) {
+        $pdo->prepare('UPDATE users SET password_hash = ?, is_active = 1 WHERE id = ?')->execute([$hash, $userId]);
+    } else {
+        $pdo->prepare('UPDATE users SET password_hash = ? WHERE id = ?')->execute([$hash, $userId]);
+    }
+
+    return [
+        'success'  => true,
+        'user_id'  => (int)$row['id'],
+        'username' => (string)$row['username'],
+    ];
+}
+
+function getAdminResetKey(): string
+{
+    $val = getenv('ADMIN_RESET_KEY');
+    if ($val === false && isset($_ENV['ADMIN_RESET_KEY'])) {
+        $val = (string)$_ENV['ADMIN_RESET_KEY'];
+    }
+    if ($val === false && isset($_SERVER['ADMIN_RESET_KEY'])) {
+        $val = (string)$_SERVER['ADMIN_RESET_KEY'];
+    }
+    $key = trim((string)($val === false ? '' : $val));
+    if (strlen($key) < 16) {
+        return '';
+    }
+    $marker = sys_get_temp_dir() . '/bb_admin_reset_' . hash('sha256', $key) . '.used';
+    if (is_file($marker)) {
+        return '';
+    }
+    return $key;
+}
+
+function markAdminResetKeyUsed(string $key): void
+{
+    if ($key === '') {
+        return;
+    }
+    $marker = sys_get_temp_dir() . '/bb_admin_reset_' . hash('sha256', $key) . '.used';
+    @file_put_contents($marker, (string)time(), LOCK_EX);
 }
 
 function listAdmins(PDO $pdo): array

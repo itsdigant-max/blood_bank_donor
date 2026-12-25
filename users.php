@@ -32,6 +32,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             setUserActive($pdo, $targetId, $newState);
             setFlash('success', 'User account status updated.');
         }
+    } elseif ($action === 'change_password') {
+        $targetId    = (int)($_POST['user_id'] ?? 0);
+        $newPassword = (string)($_POST['new_password'] ?? '');
+        $confirm     = (string)($_POST['confirm_password'] ?? '');
+        if ($newPassword !== $confirm) {
+            setFlash('error', 'New password and confirmation do not match.');
+        } else {
+            $res = updateUserPassword($pdo, $targetId, $newPassword);
+            if (!empty($res['success'])) {
+                setFlash('success', 'Updated password for user ' . $res['username'] . '.');
+            } else {
+                setFlash('error', implode(' ', $res['errors'] ?? ['Could not update password.']));
+            }
+        }
     }
     redirectTo('users.php');
 }
@@ -163,6 +177,35 @@ renderHeader('Users & Admin Management', 'users', $user);
                 </tbody>
             </table>
         </div>
+    </div>
+
+    <div class="card">
+        <h2>Change User Password</h2>
+        <form method="post" action="users.php" class="form-grid">
+            <?= csrfField() ?>
+            <input type="hidden" name="action" value="change_password">
+            <div class="form-group">
+                <label for="pw_user_id">Account</label>
+                <select id="pw_user_id" name="user_id" required>
+                    <?php foreach ($users as $u): ?>
+                        <option value="<?= e($u['id']) ?>" <?= ((int)$u['id'] === (int)$user['id']) ? 'selected' : '' ?>>
+                            <?= e($u['username']) ?> (<?= e($u['role']) ?>)
+                        </option>
+                    <?php endforeach; ?>
+                </select>
+            </div>
+            <div class="form-group">
+                <label for="pw_new">New Password (min 6 chars)</label>
+                <input type="password" id="pw_new" name="new_password" minlength="6" required>
+            </div>
+            <div class="form-group">
+                <label for="pw_confirm">Confirm New Password</label>
+                <input type="password" id="pw_confirm" name="confirm_password" minlength="6" required>
+            </div>
+            <div class="form-group full">
+                <button type="submit" class="btn btn-primary">Update Password</button>
+            </div>
+        </form>
     </div>
 
     <div class="card">
