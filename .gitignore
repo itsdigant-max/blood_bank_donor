@@ -1,7 +1,6 @@
 # Environment & local secrets
 .env
 .env.*
-config/database.local.php
 
 # Logs & temporary files
 *.log

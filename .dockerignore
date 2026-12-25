@@ -2,7 +2,6 @@
 .gitignore
 .env
 .env.*
-config/database.local.php
 README.md
 *.zip
 *.log

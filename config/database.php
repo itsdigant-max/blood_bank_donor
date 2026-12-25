@@ -27,21 +27,6 @@ $db   = $readEnv('DB_NAME', 'MYSQLDATABASE', 'MYSQL_DATABASE');
 $user = $readEnv('DB_USER', 'MYSQLUSER');
 $pass = $readEnv('DB_PASS', 'MYSQLPASSWORD', 'MYSQL_ROOT_PASSWORD');
 
-$localOverridePath = __DIR__ . '/database.local.php';
-if ($host === null && is_file($localOverridePath)) {
-    $localConfig = require $localOverridePath;
-    if (is_array($localConfig)) {
-        return array_merge([
-            'host'    => 'localhost',
-            'port'    => 3306,
-            'db'      => 'bloodbank',
-            'user'    => 'root',
-            'pass'    => '',
-            'charset' => 'utf8mb4',
-        ], $localConfig);
-    }
-}
-
 return [
     'host'    => ($host !== null && $host !== '') ? $host : 'localhost',
     'port'    => ($port !== null && $port !== '') ? (int)$port : 3306,
