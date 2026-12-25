@@ -61,7 +61,7 @@ $hasPending = is_array($pending) && !empty($pending['otp_id']) && !empty($pendin
 $old        = $_SESSION['reg_form_old'] ?? [];
 unset($_SESSION['reg_form_old']);
 
-renderHeader('Register as User', 'register', null);
+renderHeader('Register New User', 'register', null);
 ?>
 
 <?php if ($hasPending): ?>
@@ -101,7 +101,7 @@ renderHeader('Register as User', 'register', null);
 
 <?php else: ?>
     <div class="card auth-box">
-        <h2>Register as User</h2>
+        <h2>Register New User</h2>
         <p class="muted">
             Create one user account using your email, password, and OTP verification. Once signed in, you can donate blood or request blood (as a patient or hospital).
         </p>

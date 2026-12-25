@@ -62,7 +62,7 @@ renderHeader('Sign In', 'login', null);
         <span style="font-size: 0.9rem; font-weight: 600; color: #7f1d1d;">
             New Visitor? Create a User account:
         </span>
-        <a href="register.php" class="btn btn-light-red btn-register">Register as User</a>
+        <a href="register.php" class="btn btn-light-red btn-register">Register New User</a>
     </div>
 </div>
 
