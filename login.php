@@ -58,11 +58,11 @@ renderHeader('Sign In', 'login', null);
         </p>
     <?php endif; ?>
     <hr style="border: 0; border-top: 1px solid rgba(252, 165, 165, 0.55); margin: 1.1rem 0 0.9rem;">
-    <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap;">
+    <div style="display: flex; flex-direction: column; gap: 0.6rem;">
         <span style="font-size: 0.9rem; font-weight: 600; color: #7f1d1d;">
             New Visitor? Create a User account:
         </span>
-        <a href="register.php" class="btn btn-sm btn-secondary">Register as User (Email &amp; OTP)</a>
+        <a href="register.php" class="btn btn-light-red btn-register">Register as User</a>
     </div>
 </div>
 

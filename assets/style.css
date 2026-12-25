@@ -753,6 +753,28 @@ textarea:focus {
     border-color: #b91c1c;
 }
 
+.btn-light-red {
+    background: linear-gradient(180deg, #fee2e2 0%, #fecaca 100%);
+    color: #991b1b;
+    border-color: #f87171;
+    box-shadow: 0 3px 10px rgba(185, 28, 28, 0.12);
+    transition: background-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+.btn-light-red:hover {
+    background: linear-gradient(180deg, #fecaca 0%, #fca5a5 100%);
+    color: #7f1d1d;
+    border-color: #ef4444;
+    transform: translateY(-1px);
+    box-shadow: 0 5px 14px rgba(185, 28, 28, 0.18);
+}
+
+.btn-register {
+    width: 100%;
+    padding: 0.72rem 1.25rem;
+    font-size: 1rem;
+}
+
 .record-tabs {
     display: flex;
     gap: 0.65rem;

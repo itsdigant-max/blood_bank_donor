@@ -61,7 +61,7 @@ $hasPending = is_array($pending) && !empty($pending['otp_id']) && !empty($pendin
 $old        = $_SESSION['reg_form_old'] ?? [];
 unset($_SESSION['reg_form_old']);
 
-renderHeader('Register as User (Email & OTP)', 'register', null);
+renderHeader('Register as User', 'register', null);
 ?>
 
 <?php if ($hasPending): ?>
