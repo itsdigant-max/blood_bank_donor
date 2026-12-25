@@ -5,20 +5,27 @@
 
 function renderHeader(string $pageTitle, string $activeNav = '', ?array $user = null): void
 {
-    $navItems = [
-        'dashboard'      => ['label' => 'Dashboard', 'href' => 'index.php'],
-        'donors'         => ['label' => 'Donors', 'href' => 'donors.php'],
-        'donations'      => ['label' => 'Donations', 'href' => 'donations.php'],
-        'blood_stock'    => ['label' => 'Blood Stock', 'href' => 'blood_stock.php'],
-        'patients'       => ['label' => 'Patients', 'href' => 'patients.php'],
-        'hospitals'      => ['label' => 'Hospitals', 'href' => 'hospitals.php'],
-        'blood_requests' => ['label' => 'Blood Requests', 'href' => 'blood_requests.php'],
-    ];
-    if (isAdminUser($user)) {
-        $navItems['manage_records'] = ['label' => 'Manage Records', 'href' => 'manage_records.php'];
-        $navItems['users'] = ['label' => 'Users & Admin', 'href' => 'users.php'];
+    if ($user && !isStaffOrAdmin($user)) {
+        $navItems = [
+            'dashboard'   => ['label' => 'My Portal', 'href' => 'index.php'],
+            'blood_stock' => ['label' => 'Blood Stock', 'href' => 'blood_stock.php'],
+        ];
+    } else {
+        $navItems = [
+            'dashboard'      => ['label' => 'Dashboard', 'href' => 'index.php'],
+            'donors'         => ['label' => 'Donors', 'href' => 'donors.php'],
+            'donations'      => ['label' => 'Donations', 'href' => 'donations.php'],
+            'blood_stock'    => ['label' => 'Blood Stock', 'href' => 'blood_stock.php'],
+            'patients'       => ['label' => 'Patients', 'href' => 'patients.php'],
+            'hospitals'      => ['label' => 'Hospitals', 'href' => 'hospitals.php'],
+            'blood_requests' => ['label' => 'Blood Requests', 'href' => 'blood_requests.php'],
+        ];
+        if (isAdminUser($user)) {
+            $navItems['manage_records'] = ['label' => 'Manage Records', 'href' => 'manage_records.php'];
+            $navItems['users'] = ['label' => 'Users & Admin', 'href' => 'users.php'];
+        }
+        $navItems['setup'] = ['label' => 'Setup', 'href' => 'setup.php'];
     }
-    $navItems['setup'] = ['label' => 'Setup', 'href' => 'setup.php'];
 
     $flash = getFlash();
     $cssVersion = @filemtime(__DIR__ . '/../assets/style.css') ?: '1';
@@ -83,6 +90,7 @@ function renderHeader(string $pageTitle, string $activeNav = '', ?array $user = 
         <?php else: ?>
             <nav class="nav-links">
                 <a href="login.php" class="nav-link <?= $activeNav === 'login' ? 'active' : '' ?>">Login</a>
+                <a href="register.php" class="nav-link <?= $activeNav === 'register' ? 'active' : '' ?>">Register</a>
                 <a href="setup.php" class="nav-link <?= $activeNav === 'setup' ? 'active' : '' ?>">Setup</a>
             </nav>
         <?php endif; ?>
@@ -115,7 +123,7 @@ function getBloodGroupStyleClass(string $bloodGroup): string
     return $map[$bloodGroup] ?? 'bg-a-pos';
 }
 
-function renderBloodGroupCards(array $inventory, bool $showStatus = true): void
+function renderBloodGroupCards(array $inventory, bool $showStatus = true, bool $showFindDonors = true): void
 {
     ?>
     <div class="blood-grid">
@@ -150,9 +158,11 @@ function renderBloodGroupCards(array $inventory, bool $showStatus = true): void
                         <?php endif; ?>
                     </div>
                 <?php endif; ?>
-                <a href="donors.php?blood_group=<?= urlencode($bg) ?>&amp;eligible_only=1" class="blood-card-btn">
-                    Find Donors &rarr;
-                </a>
+                <?php if ($showFindDonors): ?>
+                    <a href="donors.php?blood_group=<?= urlencode($bg) ?>&amp;eligible_only=1" class="blood-card-btn">
+                        Find Donors &rarr;
+                    </a>
+                <?php endif; ?>
             </article>
         <?php endforeach; ?>
     </div>

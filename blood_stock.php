@@ -2,11 +2,16 @@
 require_once __DIR__ . '/includes/bootstrap.php';
 require_once __DIR__ . '/includes/layout.php';
 
-$pdo  = ensureDatabaseReady();
-$user = requireAuth($pdo);
+$pdo            = ensureDatabaseReady();
+$user           = requireAuth($pdo);
+$isStaffOrAdmin = isStaffOrAdmin($user);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     requireValidCsrf('blood_stock.php');
+    if (!$isStaffOrAdmin) {
+        setFlash('error', 'Only staff or administrators can modify blood stock.');
+        redirectTo('blood_stock.php');
+    }
     $action = (string)($_POST['action'] ?? '');
 
     if ($action === 'refresh_expired') {
@@ -32,15 +37,18 @@ renderHeader('Blood Stock Inventory', 'blood_stock', $user);
 <section class="stock-overview-section">
     <div class="page-head" style="margin-bottom: 1rem;">
         <h2 style="margin: 0;">Available Stock Overview</h2>
-        <form method="post" action="blood_stock.php">
-            <?= csrfField() ?>
-            <input type="hidden" name="action" value="refresh_expired">
-            <button type="submit" class="btn btn-secondary">Mark Past-Due Units Expired</button>
-        </form>
+        <?php if ($isStaffOrAdmin): ?>
+            <form method="post" action="blood_stock.php">
+                <?= csrfField() ?>
+                <input type="hidden" name="action" value="refresh_expired">
+                <button type="submit" class="btn btn-secondary">Mark Past-Due Units Expired</button>
+            </form>
+        <?php endif; ?>
     </div>
-    <?php renderBloodGroupCards($inventory); ?>
+    <?php renderBloodGroupCards($inventory, true, $isStaffOrAdmin); ?>
 </section>
 
+<?php if ($isStaffOrAdmin): ?>
 <div class="card">
     <h2>Blood Stock Units (<?= count($units) ?>)</h2>
     <form method="get" action="blood_stock.php" class="form-grid" style="margin-bottom: 1rem;">
@@ -115,5 +123,6 @@ renderHeader('Blood Stock Inventory', 'blood_stock', $user);
         </table>
     </div>
 </div>
+<?php endif; ?>
 
 <?php renderFooter(); ?>

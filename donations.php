@@ -3,7 +3,7 @@ require_once __DIR__ . '/includes/bootstrap.php';
 require_once __DIR__ . '/includes/layout.php';
 
 $pdo  = ensureDatabaseReady();
-$user = requireAuth($pdo);
+$user = requireAuth($pdo, ['admin', 'staff']);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     requireValidCsrf('donations.php');

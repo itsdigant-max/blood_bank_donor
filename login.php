@@ -57,6 +57,15 @@ renderHeader('Sign In', 'login', null);
             <a href="reset_password.php">Forgot password? Reset Admin Password</a>
         </p>
     <?php endif; ?>
+    <hr style="border: 0; border-top: 1px solid rgba(252, 165, 165, 0.55); margin: 1.1rem 0 0.9rem;">
+    <div style="font-size: 0.9rem; font-weight: 600; margin-bottom: 0.55rem; color: #7f1d1d;">
+        New Visitor? Register with Email &amp; OTP:
+    </div>
+    <div class="inline-form">
+        <a href="register.php?role=donor" class="btn btn-sm btn-secondary">Register as Donor</a>
+        <a href="register.php?role=patient" class="btn btn-sm btn-secondary">Register as Patient</a>
+        <a href="register.php?role=hospital" class="btn btn-sm btn-secondary">Register as Hospital</a>
+    </div>
 </div>
 
 <?php renderFooter(); ?>

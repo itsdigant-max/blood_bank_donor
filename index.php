@@ -2,8 +2,18 @@
 require_once __DIR__ . '/includes/bootstrap.php';
 require_once __DIR__ . '/includes/layout.php';
 
-$pdo   = ensureDatabaseReady();
-$user  = requireAuth($pdo);
+$pdo  = ensureDatabaseReady();
+$user = requireAuth($pdo);
+
+if (!isStaffOrAdmin($user)) {
+    require_once __DIR__ . '/includes/portal_views.php';
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        handleSelfServicePortalPost($pdo, $user);
+    }
+    renderSelfServicePortal($pdo, $user);
+    exit;
+}
+
 $stats = getDashboardStats($pdo);
 $recentDonations = listDonations($pdo, 5);
 $recentRequests  = array_slice(listBloodRequests($pdo), 0, 5);

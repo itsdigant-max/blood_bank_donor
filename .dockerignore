@@ -2,6 +2,7 @@
 .gitignore
 .env
 .env.*
+database/railway_backup.sql
 README.md
 *.zip
 *.log

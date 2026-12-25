@@ -96,6 +96,60 @@ function isDatabaseInitialized(PDO $pdo): bool
     return (int)$stmt->fetchColumn() === count($required);
 }
 
+function ensurePortalSchema(PDO $pdo): void
+{
+    static $done = false;
+    if ($done) {
+        return;
+    }
+
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS email_otps (
+            id           INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            email        VARCHAR(150) NOT NULL,
+            role         ENUM('donor','patient','hospital') NOT NULL,
+            otp_hash     VARCHAR(255) NOT NULL,
+            payload_json MEDIUMTEXT   NOT NULL,
+            attempts     TINYINT UNSIGNED NOT NULL DEFAULT 0,
+            expires_at   DATETIME NOT NULL,
+            verified_at  DATETIME NULL,
+            created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_otp_email_role (email, role, expires_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    ");
+
+    $roleCol = $pdo->query("
+        SELECT COLUMN_TYPE
+        FROM information_schema.columns
+        WHERE table_schema = DATABASE()
+          AND table_name = 'users'
+          AND column_name = 'role'
+    ")->fetchColumn();
+    if (is_string($roleCol) && !str_contains($roleCol, "'patient'")) {
+        $pdo->exec("
+            ALTER TABLE users
+            MODIFY COLUMN role ENUM('admin','staff','donor','patient','hospital') NOT NULL DEFAULT 'donor'
+        ");
+    }
+
+    $patientUserCol = $pdo->query("
+        SELECT COUNT(*)
+        FROM information_schema.columns
+        WHERE table_schema = DATABASE()
+          AND table_name = 'patients'
+          AND column_name = 'user_id'
+    ")->fetchColumn();
+    if ((int)$patientUserCol === 0) {
+        $pdo->exec("
+            ALTER TABLE patients
+            ADD COLUMN user_id INT UNSIGNED NULL UNIQUE AFTER patient_code,
+            ADD CONSTRAINT fk_patients_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+        ");
+    }
+
+    $done = true;
+}
+
 // ---------- Internal helpers ----------
 function normalizeBloodGroup(string $bloodGroup): ?string
 {
@@ -192,7 +246,7 @@ function setupDonorProgram(PDO $pdo, array $options = []): array
             username      VARCHAR(50)  NOT NULL UNIQUE,
             email         VARCHAR(150) NULL UNIQUE,
             password_hash VARCHAR(255) NOT NULL,
-            role          ENUM('admin','staff','donor','hospital') NOT NULL DEFAULT 'donor',
+            role          ENUM('admin','staff','donor','patient','hospital') NOT NULL DEFAULT 'donor',
             is_active     TINYINT(1)   NOT NULL DEFAULT 1,
             created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -280,6 +334,7 @@ function setupDonorProgram(PDO $pdo, array $options = []): array
         CREATE TABLE IF NOT EXISTS patients (
             id            INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
             patient_code  VARCHAR(24)  NOT NULL UNIQUE,
+            user_id       INT UNSIGNED NULL UNIQUE,
             full_name     VARCHAR(100) NOT NULL,
             blood_group   VARCHAR(3)   NOT NULL,
             date_of_birth DATE NULL,
@@ -289,6 +344,7 @@ function setupDonorProgram(PDO $pdo, array $options = []): array
             medical_notes VARCHAR(255) NULL,
             created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL,
             FOREIGN KEY (blood_group) REFERENCES blood_groups(blood_group),
             FOREIGN KEY (hospital_id) REFERENCES hospitals(id) ON DELETE SET NULL,
             INDEX idx_patients_group (blood_group)
@@ -427,6 +483,8 @@ function setupDonorProgram(PDO $pdo, array $options = []): array
         $seeded = seedSampleData($pdo);
     }
 
+    ensurePortalSchema($pdo);
+
     return [
         'success'       => true,
         'tables'        => ['users', 'admin', 'blood_groups', 'donors', 'hospitals', 'patients', 'donations', 'blood_stock', 'blood_requests'],
@@ -452,7 +510,7 @@ function createUser(PDO $pdo, array $d): array
     if (strlen($password) < 6 || trim($password) === '') {
         $errors[] = 'password must be at least 6 characters.';
     }
-    if (!in_array($role, ['admin', 'staff', 'donor', 'hospital'], true)) {
+    if (!in_array($role, ['admin', 'staff', 'donor', 'patient', 'hospital'], true)) {
         $errors[] = 'Invalid role.';
     }
     if ($email !== null && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
@@ -926,6 +984,7 @@ function validatePatientInput(PDO $pdo, array $d): array
     return [
         'errors' => [],
         'data'   => [
+            'user_id'       => isset($d['user_id']) && $d['user_id'] !== '' ? (int)$d['user_id'] : null,
             'full_name'     => trim((string)$d['full_name']),
             'blood_group'   => $bloodGroup,
             'date_of_birth' => $dobFormatted,
@@ -948,10 +1007,11 @@ function registerPatient(PDO $pdo, array $d): array
     return runInTransaction($pdo, function () use ($pdo, $data): array {
         $pdo->prepare("
             INSERT INTO patients
-                (patient_code, full_name, blood_group, date_of_birth, gender, phone, hospital_id, medical_notes)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (patient_code, user_id, full_name, blood_group, date_of_birth, gender, phone, hospital_id, medical_notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ")->execute([
             generateTempCode(),
+            $data['user_id'],
             $data['full_name'],
             $data['blood_group'],
             $data['date_of_birth'],
@@ -1514,18 +1574,27 @@ function listPatients(PDO $pdo, array $filters = []): array
     return $stmt->fetchAll();
 }
 
-function listDonations(PDO $pdo, int $limit = 100): array
+function listDonations(PDO $pdo, int $limit = 100, ?int $donorId = null): array
 {
+    $where = '';
+    if ($donorId !== null && $donorId > 0) {
+        $where = 'WHERE dn.donor_id = ?';
+    }
     $stmt = $pdo->prepare("
         SELECT dn.*, d.full_name AS donor_name, d.email AS donor_email,
                a.full_name AS collected_by_name, a.admin_code
         FROM donations dn
         INNER JOIN donors d ON d.id = dn.donor_id
         LEFT JOIN admin a ON a.id = dn.collected_by_admin_id
+        $where
         ORDER BY dn.donation_date DESC, dn.id DESC
         LIMIT ?
     ");
-    $stmt->bindValue(1, max(1, $limit), PDO::PARAM_INT);
+    $idx = 1;
+    if ($donorId !== null && $donorId > 0) {
+        $stmt->bindValue($idx++, $donorId, PDO::PARAM_INT);
+    }
+    $stmt->bindValue($idx, max(1, $limit), PDO::PARAM_INT);
     $stmt->execute();
     return $stmt->fetchAll();
 }
@@ -1585,6 +1654,14 @@ function listBloodRequests(PDO $pdo, array $filters = []): array
     if (!empty($filters['status']) && in_array($filters['status'], ['pending', 'partially_fulfilled', 'fulfilled', 'cancelled'], true)) {
         $clauses[] = 'br.status = ?';
         $params[]  = $filters['status'];
+    }
+    if (!empty($filters['patient_id'])) {
+        $clauses[] = 'br.patient_id = ?';
+        $params[]  = (int)$filters['patient_id'];
+    }
+    if (!empty($filters['hospital_id'])) {
+        $clauses[] = 'br.hospital_id = ?';
+        $params[]  = (int)$filters['hospital_id'];
     }
     $where = $clauses ? 'WHERE ' . implode(' AND ', $clauses) : '';
     $stmt  = $pdo->prepare("
@@ -1701,6 +1778,256 @@ function getAdminByUserId(PDO $pdo, int $userId): ?array
     $stmt->execute([$userId]);
     $row = $stmt->fetch();
     return $row ?: null;
+}
+
+function getDonorByUserId(PDO $pdo, int $userId): ?array
+{
+    $stmt = $pdo->prepare('SELECT * FROM donors WHERE user_id = ?');
+    $stmt->execute([$userId]);
+    $row = $stmt->fetch();
+    return $row ?: null;
+}
+
+function getPatientByUserId(PDO $pdo, int $userId): ?array
+{
+    $stmt = $pdo->prepare('
+        SELECT p.*, h.name AS hospital_name, h.hospital_code
+        FROM patients p
+        LEFT JOIN hospitals h ON h.id = p.hospital_id
+        WHERE p.user_id = ?
+    ');
+    $stmt->execute([$userId]);
+    $row = $stmt->fetch();
+    return $row ?: null;
+}
+
+function getHospitalByUserId(PDO $pdo, int $userId): ?array
+{
+    $stmt = $pdo->prepare('SELECT * FROM hospitals WHERE user_id = ?');
+    $stmt->execute([$userId]);
+    $row = $stmt->fetch();
+    return $row ?: null;
+}
+
+function generateUniqueUsernameFromEmail(PDO $pdo, string $email): string
+{
+    $local = strtolower((string)strtok($email, '@'));
+    $base  = preg_replace('/[^a-z0-9_.-]/', '_', $local);
+    $base  = trim((string)$base, '._-');
+    if (strlen($base) < 3) {
+        $base = 'user_' . substr(bin2hex(random_bytes(3)), 0, 6);
+    }
+    $base = substr($base, 0, 42);
+
+    $stmt = $pdo->prepare('SELECT id FROM users WHERE username = ?');
+    $candidate = $base;
+    $suffix = 1;
+    while (true) {
+        $stmt->execute([$candidate]);
+        if (!$stmt->fetch()) {
+            return $candidate;
+        }
+        $candidate = substr($base, 0, 40) . '_' . (++$suffix);
+    }
+}
+
+function initiateEmailOtpRegistration(PDO $pdo, string $role, array $input): array
+{
+    ensurePortalSchema($pdo);
+
+    $role = strtolower(trim($role));
+    if (!in_array($role, ['donor', 'patient', 'hospital'], true)) {
+        return ['success' => false, 'errors' => ['Invalid account type.']];
+    }
+
+    $email           = strtolower(trim((string)($input['email'] ?? '')));
+    $password        = (string)($input['password'] ?? '');
+    $confirmPassword = (string)($input['confirm_password'] ?? '');
+
+    $errors = [];
+    if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        $errors[] = 'Valid email address is required.';
+    }
+    if (strlen($password) < 6 || trim($password) === '') {
+        $errors[] = 'Password must be at least 6 characters.';
+    } elseif ($password !== $confirmPassword) {
+        $errors[] = 'Password and confirmation do not match.';
+    }
+
+    if ($errors) {
+        return ['success' => false, 'errors' => $errors];
+    }
+
+    $dupUser = $pdo->prepare('SELECT id FROM users WHERE email = ?');
+    $dupUser->execute([$email]);
+    if ($dupUser->fetch()) {
+        return ['success' => false, 'errors' => ['An account with this email already exists. Please sign in instead.']];
+    }
+
+    $profileData = [];
+    $recipientName = 'Member';
+
+    if ($role === 'donor') {
+        $input['email'] = $email;
+        $validated = validateDonorInput($input);
+        if ($validated['errors']) {
+            return ['success' => false, 'errors' => $validated['errors']];
+        }
+        $dupDonor = $pdo->prepare('SELECT id FROM donors WHERE email = ?');
+        $dupDonor->execute([$email]);
+        if ($dupDonor->fetch()) {
+            return ['success' => false, 'errors' => ['A donor record with this email already exists. Please contact an administrator.']];
+        }
+        $profileData   = $validated['data'];
+        $recipientName = (string)$profileData['full_name'];
+    } elseif ($role === 'patient') {
+        $validated = validatePatientInput($pdo, $input);
+        if ($validated['errors']) {
+            return ['success' => false, 'errors' => $validated['errors']];
+        }
+        $profileData   = $validated['data'];
+        $recipientName = (string)$profileData['full_name'];
+    } else {
+        $input['email'] = $email;
+        $validated = validateHospitalInput($input);
+        if ($validated['errors']) {
+            return ['success' => false, 'errors' => $validated['errors']];
+        }
+        $profileData = $validated['data'];
+        if ($profileData['license_number'] !== null) {
+            $dupLic = $pdo->prepare('SELECT id FROM hospitals WHERE license_number = ?');
+            $dupLic->execute([$profileData['license_number']]);
+            if ($dupLic->fetch()) {
+                return ['success' => false, 'errors' => ['A hospital with this license number already exists.']];
+            }
+        }
+        $recipientName = (string)$profileData['name'];
+    }
+
+    $otpCode   = (string)random_int(100000, 999999);
+    $otpHash   = password_hash($otpCode, PASSWORD_DEFAULT);
+    $expiresAt = (new DateTimeImmutable('+10 minutes'))->format('Y-m-d H:i:s');
+
+    $payloadJson = json_encode([
+        'password_hash' => password_hash($password, PASSWORD_DEFAULT),
+        'profile'       => $profileData,
+    ], JSON_THROW_ON_ERROR);
+
+    $pdo->prepare('DELETE FROM email_otps WHERE email = ? AND role = ? AND verified_at IS NULL')
+        ->execute([$email, $role]);
+
+    $pdo->prepare('
+        INSERT INTO email_otps (email, role, otp_hash, payload_json, attempts, expires_at)
+        VALUES (?, ?, ?, ?, 0, ?)
+    ')->execute([$email, $role, $otpHash, $payloadJson, $expiresAt]);
+    $otpId = (int)$pdo->lastInsertId();
+
+    require_once __DIR__ . '/includes/mailer.php';
+    $mailResult = sendOtpEmail($email, $otpCode, $role, $recipientName);
+    if ($mailResult['mode'] === 'error') {
+        $pdo->prepare('DELETE FROM email_otps WHERE id = ?')->execute([$otpId]);
+        return ['success' => false, 'errors' => ['Could not send verification email: ' . ($mailResult['error'] ?? 'SMTP error.')]];
+    }
+
+    return [
+        'success'  => true,
+        'otp_id'   => $otpId,
+        'email'    => $email,
+        'role'     => $role,
+        'mail'     => $mailResult,
+        'demo_otp' => $mailResult['mode'] === 'demo' ? $otpCode : null,
+    ];
+}
+
+function verifyEmailOtpRegistration(PDO $pdo, int $otpId, string $email, string $otpCode): array
+{
+    ensurePortalSchema($pdo);
+
+    $normalizedEmail = strtolower(trim($email));
+    $cleanOtp        = preg_replace('/\s+/', '', trim($otpCode));
+    if ($otpId <= 0 || $normalizedEmail === '' || !preg_match('/^\d{6}$/', (string)$cleanOtp)) {
+        return ['success' => false, 'errors' => ['Please enter the valid 6-digit OTP sent to your email.']];
+    }
+
+    $stmt = $pdo->prepare('SELECT * FROM email_otps WHERE id = ? AND email = ? AND verified_at IS NULL');
+    $stmt->execute([$otpId, $normalizedEmail]);
+    $otpRow = $stmt->fetch();
+    if (!$otpRow) {
+        return ['success' => false, 'errors' => ['Verification session not found or already used. Please request a new OTP.']];
+    }
+
+    if ((int)$otpRow['attempts'] >= 5) {
+        return ['success' => false, 'errors' => ['Too many invalid OTP attempts. Please request a new OTP.']];
+    }
+
+    $nowStr = (new DateTimeImmutable('now'))->format('Y-m-d H:i:s');
+    if ((string)$otpRow['expires_at'] < $nowStr) {
+        return ['success' => false, 'errors' => ['This OTP has expired. Please request a new OTP.']];
+    }
+
+    if (!password_verify((string)$cleanOtp, (string)$otpRow['otp_hash'])) {
+        $nextAttempts = (int)$otpRow['attempts'] + 1;
+        $pdo->prepare('UPDATE email_otps SET attempts = ? WHERE id = ?')->execute([$nextAttempts, $otpId]);
+        $remaining = max(0, 5 - $nextAttempts);
+        return ['success' => false, 'errors' => ["Incorrect OTP code ($remaining attempt(s) remaining)."]];
+    }
+
+    $payload = json_decode((string)$otpRow['payload_json'], true);
+    if (!is_array($payload) || empty($payload['password_hash']) || empty($payload['profile']) || !is_array($payload['profile'])) {
+        return ['success' => false, 'errors' => ['Corrupted registration payload. Please start again.']];
+    }
+
+    $role         = (string)$otpRow['role'];
+    $passwordHash = (string)$payload['password_hash'];
+    $profile      = $payload['profile'];
+
+    try {
+        return runInTransaction($pdo, function () use ($pdo, $otpId, $normalizedEmail, $role, $passwordHash, $profile): array {
+            $dupUser = $pdo->prepare('SELECT id FROM users WHERE email = ?');
+            $dupUser->execute([$normalizedEmail]);
+            if ($dupUser->fetch()) {
+                return ['success' => false, 'errors' => ['An account with this email already exists.']];
+            }
+
+            $username = generateUniqueUsernameFromEmail($pdo, $normalizedEmail);
+            $pdo->prepare('INSERT INTO users (user_code, username, email, password_hash, role, is_active) VALUES (?, ?, ?, ?, ?, 1)')
+                ->execute([generateTempCode(), $username, $normalizedEmail, $passwordHash, $role]);
+            $userId   = (int)$pdo->lastInsertId();
+            $userCode = sprintf('USR-%04d', $userId);
+            $pdo->prepare('UPDATE users SET user_code = ? WHERE id = ?')->execute([$userCode, $userId]);
+
+            $profile['user_id'] = $userId;
+            if ($role === 'donor') {
+                $profile['email'] = $normalizedEmail;
+                $res = registerDonor($pdo, $profile);
+                if (empty($res['success'])) {
+                    throw new RuntimeException(implode(' ', $res['errors'] ?? ['Could not create donor profile.']));
+                }
+            } elseif ($role === 'patient') {
+                $res = registerPatient($pdo, $profile);
+                if (empty($res['success'])) {
+                    throw new RuntimeException(implode(' ', $res['errors'] ?? ['Could not create patient profile.']));
+                }
+            } elseif ($role === 'hospital') {
+                $profile['email']       = $normalizedEmail;
+                $profile['is_verified'] = 0;
+                $res = registerHospital($pdo, $profile);
+                if (empty($res['success'])) {
+                    throw new RuntimeException(implode(' ', $res['errors'] ?? ['Could not create hospital profile.']));
+                }
+            }
+
+            $pdo->prepare('UPDATE email_otps SET verified_at = NOW() WHERE id = ?')->execute([$otpId]);
+
+            $userStmt = $pdo->prepare('SELECT id, user_code, username, email, role, is_active FROM users WHERE id = ?');
+            $userStmt->execute([$userId]);
+            $createdUser = $userStmt->fetch();
+
+            return ['success' => true, 'user' => $createdUser];
+        });
+    } catch (Throwable $e) {
+        return ['success' => false, 'errors' => [$e->getMessage()]];
+    }
 }
 
 function getDashboardStats(PDO $pdo): array

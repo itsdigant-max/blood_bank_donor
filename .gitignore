@@ -1,6 +1,7 @@
 # Environment & local secrets
 .env
 .env.*
+database/railway_backup.sql
 
 # Logs & temporary files
 *.log

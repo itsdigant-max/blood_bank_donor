@@ -76,6 +76,7 @@ renderHeader('Users & Admin Management', 'users', $user);
                     <option value="staff">Staff</option>
                     <option value="hospital">Hospital</option>
                     <option value="donor">Donor</option>
+                    <option value="patient">Patient</option>
                     <option value="admin">Admin</option>
                 </select>
             </div>

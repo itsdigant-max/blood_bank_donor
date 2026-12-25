@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS users (
     username      VARCHAR(50)  NOT NULL UNIQUE,
     email         VARCHAR(150) NULL UNIQUE,
     password_hash VARCHAR(255) NOT NULL,
-    role          ENUM('admin','staff','donor','hospital') NOT NULL DEFAULT 'donor',
+    role          ENUM('admin','staff','donor','patient','hospital') NOT NULL DEFAULT 'donor',
     is_active     TINYINT(1)   NOT NULL DEFAULT 1,
     created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS hospitals (
 CREATE TABLE IF NOT EXISTS patients (
     id            INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     patient_code  VARCHAR(24)  NOT NULL UNIQUE,
+    user_id       INT UNSIGNED NULL UNIQUE,
     full_name     VARCHAR(100) NOT NULL,
     blood_group   VARCHAR(3)   NOT NULL,
     date_of_birth DATE NULL,
@@ -111,6 +112,7 @@ CREATE TABLE IF NOT EXISTS patients (
     medical_notes VARCHAR(255) NULL,
     created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL,
     FOREIGN KEY (blood_group) REFERENCES blood_groups(blood_group),
     FOREIGN KEY (hospital_id) REFERENCES hospitals(id) ON DELETE SET NULL,
     INDEX idx_patients_group (blood_group)
@@ -186,4 +188,18 @@ CREATE TABLE IF NOT EXISTS unit_issues (
     FOREIGN KEY (request_id) REFERENCES blood_requests(id) ON DELETE CASCADE,
     FOREIGN KEY (stock_id) REFERENCES blood_stock(id) ON DELETE CASCADE,
     FOREIGN KEY (issued_by_admin_id) REFERENCES admin(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 11. email_otps (self-registration OTP verification)
+CREATE TABLE IF NOT EXISTS email_otps (
+    id           INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    email        VARCHAR(150) NOT NULL,
+    role         ENUM('donor','patient','hospital') NOT NULL,
+    otp_hash     VARCHAR(255) NOT NULL,
+    payload_json MEDIUMTEXT   NOT NULL,
+    attempts     TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    expires_at   DATETIME NOT NULL,
+    verified_at  DATETIME NULL,
+    created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_otp_email_role (email, role, expires_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

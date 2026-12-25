@@ -78,6 +78,7 @@ function ensureDatabaseReady(): PDO
         if (!isDatabaseInitialized($pdo)) {
             redirectTo('setup.php');
         }
+        ensurePortalSchema($pdo);
         return $pdo;
     } catch (Throwable $e) {
         setFlash('error', 'Database connection failed: ' . $e->getMessage());
@@ -147,6 +148,11 @@ function requireAuth(PDO $pdo, array $allowedRoles = []): array
 function isAdminUser(?array $user): bool
 {
     return $user !== null && ($user['role'] ?? '') === 'admin';
+}
+
+function isStaffOrAdmin(?array $user): bool
+{
+    return $user !== null && in_array(($user['role'] ?? ''), ['admin', 'staff'], true);
 }
 
 function requireAdminMutation(?array $user, string $redirectTarget): void
